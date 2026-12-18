@@ -14,6 +14,44 @@ void kv_write
     int head_dim,
     torch::Tensor row_map
 );
+
+// Unified paged KV pool (EXL2_KV_POOL): arena destinations + device page table.
+void kv_write_paged
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor cache_k,
+    torch::Tensor cache_v,
+    torch::Tensor pos,
+    torch::Tensor page_table,
+    int pt_stride,
+    int page_size,
+    int batch_size,
+    int q_len,
+    int kv_heads,
+    int head_dim,
+    int max_seq_len
+);
+void kv_quant_new_paged
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor k_i8,
+    torch::Tensor v_i8,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor pos,
+    torch::Tensor page_table,
+    int pt_stride,
+    int page_size,
+    int batch_size,
+    int q_len,
+    int kv_heads,
+    int head_dim,
+    int max_seq_len,
+    int group_size
+);
+
 void fp8_to_fp16(torch::Tensor in_tensor, torch::Tensor out_tensor, int batch_size, int offset, int width);
 
 void fp16_to_q_kv
@@ -141,7 +179,10 @@ void int8_verify
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 void kv_quant_chunk
@@ -188,7 +229,9 @@ void kv_dequant
     int n,
     int kv_heads,
     int head_dim,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride
 );
 
 void int8_attn_fast
@@ -210,7 +253,10 @@ void int8_attn_fast
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 void int8_attn_hmma
@@ -231,7 +277,10 @@ void int8_attn_hmma
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 void int8_attn_fa2
@@ -253,7 +302,10 @@ void int8_attn_fa2
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 void int8_decode
@@ -274,7 +326,10 @@ void int8_decode
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 // Generic quantized KV, independent per-side precision (fp16/int8/q6/int4).
@@ -293,7 +348,10 @@ void kvq_quant_new
     int q_len,
     int kv_heads,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 void kvq_quant_chunk
@@ -321,7 +379,9 @@ void kvq_dequant
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    torch::Tensor page_table,
+    int pt_stride
 );
 
 void kvq_attn
@@ -343,7 +403,10 @@ void kvq_attn
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int window
+    int window,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 );
 
 //void array_fp16_to_fp8_ref(torch::Tensor in_tensor, torch::Tensor out_tensor, int size);

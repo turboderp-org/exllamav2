@@ -38,6 +38,8 @@ void int8_decode_cuda
     float* pl,                // (batch, num_splits, nq, 2)
     const int* kv_len_dev,    // device scalar or (batch,) per-row lengths
     const int* row_map,       // optional (batch,) logical->physical shadow row, NULL = identity
+    const int* page_table,    // unified pool: device logical->physical page table, NULL = row mode
+    int pt_stride,
     int depth,                // cache depth (batch stride)
     int batch_size,
     int num_qo_heads,
@@ -77,6 +79,8 @@ void int8_verify_cuda
     float* pl,
     const int* kv_len_dev,
     const int* row_map,
+    const int* page_table,
+    int pt_stride,
     int depth,
     int batch_size,
     int q_len,

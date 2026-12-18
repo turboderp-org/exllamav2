@@ -1,5 +1,6 @@
 #include "int8_decode.cuh"
 #include <cstdio>
+#include "kv_paged.cuh"
 
 // One warp per CTA. Each lane owns HD/32 contiguous dims of one q-head; the warp
 // cooperates on one key at a time (dot via shfl reduction), streaming its split's
@@ -20,6 +21,8 @@ int8_decode_kernel
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth,
     int num_qo_heads,
     int num_kv_heads,
@@ -64,23 +67,24 @@ int8_decode_kernel
     for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    const long kv_row = (long)depth * num_kv_heads;
-    const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
-    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const int8_t* kbase = k_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD + d0;
+    const int8_t* vbase = v_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD + d0;
+    const half* skbase = k_scale + (rowoff * num_kv_heads + kvh) * ng + gidx;
+    const half* svbase = v_scale + (rowoff * num_kv_heads + kvh) * ng + gidx;
     const long sstride = (long)num_kv_heads * ng;
 
     int8_t kr[DPL], vr[DPL];
     float sk = 0.0f, sv = 0.0f;
     auto load_key = [&](int key)
     {
-        const int8_t* kp = kbase + (long)key * num_kv_heads * HD;
-        const int8_t* vp = vbase + (long)key * num_kv_heads * HD;
+        const long ko = kv_paged_key(page_table, pt_stride, b, key, 0);  // base pointers already carry rowoff; ko is the within-base key offset
+        const int8_t* kp = kbase + ko * num_kv_heads * HD;
+        const int8_t* vp = vbase + ko * num_kv_heads * HD;
         int8_load_dims<DPL>(kr, kp);
         int8_load_dims<DPL>(vr, vp);
-        sk = __half2float(skbase[(long)key * sstride]);
-        sv = __half2float(svbase[(long)key * sstride]);
+        sk = __half2float(skbase[ko * sstride]);
+        sv = __half2float(svbase[ko * sstride]);
     };
 
     if (kv_begin < kv_end) load_key(kv_begin);
@@ -91,12 +95,13 @@ int8_decode_kernel
         float sk2 = 0.0f, sv2 = 0.0f;
         if (key + 1 < kv_end)
         {
-            const int8_t* kp = kbase + (long)(key + 1) * num_kv_heads * HD;
-            const int8_t* vp = vbase + (long)(key + 1) * num_kv_heads * HD;
+            const long ko = kv_paged_key(page_table, pt_stride, b, key + 1, 0);  // base pointers already carry rowoff; ko is the within-base key offset
+            const int8_t* kp = kbase + ko * num_kv_heads * HD;
+            const int8_t* vp = vbase + ko * num_kv_heads * HD;
             int8_load_dims<DPL>(kr2, kp);
             int8_load_dims<DPL>(vr2, vp);
-            sk2 = __half2float(skbase[(long)(key + 1) * sstride]);
-            sv2 = __half2float(svbase[(long)(key + 1) * sstride]);
+            sk2 = __half2float(skbase[ko * sstride]);
+            sv2 = __half2float(svbase[ko * sstride]);
         }
 
         float s = 0.0f;
@@ -149,6 +154,8 @@ int8_verify_kernel
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth,
     int q_len,
     int num_qo_heads,
@@ -191,22 +198,24 @@ int8_verify_kernel
     for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
-    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const int8_t* kbase = k_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD + d0;
+    const int8_t* vbase = v_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD + d0;
+    const half* skbase = k_scale + (rowoff * num_kv_heads + kvh) * ng + gidx;
+    const half* svbase = v_scale + (rowoff * num_kv_heads + kvh) * ng + gidx;
     const long sstride = (long)num_kv_heads * ng;
 
     int8_t kr[DPL], vr[DPL];
     float sk = 0.0f, sv = 0.0f;
     if (kv_begin < kv_end)
     {
-        const int8_t* kp = kbase + (long)kv_begin * num_kv_heads * HD;
-        const int8_t* vp = vbase + (long)kv_begin * num_kv_heads * HD;
+        const long ko = kv_paged_key(page_table, pt_stride, b, kv_begin, 0);  // base pointers already carry rowoff; ko is the within-base key offset
+        const int8_t* kp = kbase + ko * num_kv_heads * HD;
+        const int8_t* vp = vbase + ko * num_kv_heads * HD;
         int8_load_dims<DPL>(kr, kp);
         int8_load_dims<DPL>(vr, vp);
-        sk = __half2float(skbase[(long)kv_begin * sstride]);
-        sv = __half2float(svbase[(long)kv_begin * sstride]);
+        sk = __half2float(skbase[ko * sstride]);
+        sv = __half2float(svbase[ko * sstride]);
     }
     for (int key = kv_begin; key < kv_end; key++)
     {
@@ -214,12 +223,13 @@ int8_verify_kernel
         float sk2 = 0.0f, sv2 = 0.0f;
         if (key + 1 < kv_end)
         {
-            const int8_t* kp = kbase + (long)(key + 1) * num_kv_heads * HD;
-            const int8_t* vp = vbase + (long)(key + 1) * num_kv_heads * HD;
+            const long ko = kv_paged_key(page_table, pt_stride, b, key + 1, 0);  // base pointers already carry rowoff; ko is the within-base key offset
+            const int8_t* kp = kbase + ko * num_kv_heads * HD;
+            const int8_t* vp = vbase + ko * num_kv_heads * HD;
             int8_load_dims<DPL>(kr2, kp);
             int8_load_dims<DPL>(vr2, vp);
-            sk2 = __half2float(skbase[(long)(key + 1) * sstride]);
-            sv2 = __half2float(svbase[(long)(key + 1) * sstride]);
+            sk2 = __half2float(skbase[ko * sstride]);
+            sv2 = __half2float(svbase[ko * sstride]);
         }
 
         float s = 0.0f;
@@ -336,6 +346,8 @@ void int8_decode_cuda
     float* pl,
     const int* kv_len_dev,
     const int* row_map,
+    const int* page_table,
+    int pt_stride,
     int depth,
     int batch_size,
     int num_qo_heads,
@@ -354,24 +366,28 @@ void int8_decode_cuda
     {
         int8_decode_kernel<512><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else if (head_dim == 256)
     {
         int8_decode_kernel<256><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else if (head_dim == 128)
     {
         int8_decode_kernel<128><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else if (head_dim == 64)
     {
         int8_decode_kernel<64><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else return;
@@ -399,6 +415,8 @@ void int8_verify_cuda
     float* pl,
     const int* kv_len_dev,
     const int* row_map,
+    const int* page_table,
+    int pt_stride,
     int depth,
     int batch_size,
     int q_len,
@@ -419,6 +437,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<512><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<512><<<mgrid, 512, 0, stream>>>(po, pl, o, hr, num_splits);
@@ -427,6 +446,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<256><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<256><<<mgrid, 256, 0, stream>>>(po, pl, o, hr, num_splits);
@@ -435,6 +455,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<128><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<128><<<mgrid, 128, 0, stream>>>(po, pl, o, hr, num_splits);
@@ -443,6 +464,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<64><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<64><<<mgrid, 64, 0, stream>>>(po, pl, o, hr, num_splits);

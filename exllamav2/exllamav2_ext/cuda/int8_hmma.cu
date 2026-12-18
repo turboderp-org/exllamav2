@@ -1,5 +1,6 @@
 #include "int8_hmma.cuh"
 #include "int8_decode.cuh"
+#include "kv_paged.cuh"
 
 #include <mma.h>
 using namespace nvcuda;
@@ -21,7 +22,9 @@ int8_verify_hmma_kernel(
     const int8_t* __restrict__ v_i8, const half* __restrict__ k_scale,
     const half* __restrict__ v_scale, float* __restrict__ po,
     float* __restrict__ pl, const int* __restrict__ kv_len_dev,
-    const int* __restrict__ row_map, int depth, int q_len,
+    const int* __restrict__ row_map,
+    const int* __restrict__ page_table, int pt_stride,
+    int depth, int q_len,
     int num_qo_heads, int num_kv_heads, int num_splits, int batch_size,
     float scale_log2e)
 {
@@ -74,10 +77,11 @@ int8_verify_hmma_kernel(
     const int causA = kv_len0 - q_len + (qiA % q_len) + 1;
     const int causB = kv_len0 - q_len + (qiB % q_len) + 1;
 
-    const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD;
-    const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD;
-    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
-    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const int8_t* kbase = k_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD;
+    const int8_t* vbase = v_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD;
+    const half* skbase = k_scale + rowoff * num_kv_heads + kvh;
+    const half* svbase = v_scale + rowoff * num_kv_heads + kvh;
 
     for (int key = kv_begin; key < kv_end; key += TK)
     {
@@ -87,9 +91,10 @@ int8_verify_hmma_kernel(
             int t = i / HD, d = i % HD;
             if (t < nu)
             {
-                long go = (long)(key + t) * num_kv_heads * HD + d;
-                float sk = __half2float(skbase[(long)(key + t) * num_kv_heads]);
-                float sv = __half2float(svbase[(long)(key + t) * num_kv_heads]);
+                long ko = kv_paged_key(page_table, pt_stride, b, key + t, 0);  // base pointers already carry rowoff
+                long go = ko * num_kv_heads * HD + d;
+                float sk = __half2float(skbase[ko * num_kv_heads]);
+                float sv = __half2float(svbase[ko * num_kv_heads]);
                 Ks[i] = __float2half((float)kbase[go] * sk);
                 Vs[i] = __float2half((float)vbase[go] * sv);
             }
@@ -229,6 +234,7 @@ template <int NQ>
 static void launch_hmma(
     const half* q, const int8_t* k8, const int8_t* v8, const half* ks, const half* vs,
     float* po, float* pl, const int* kvl, const int* row_map,
+    const int* page_table, int pt_stride,
     int depth, int qlen, int nq, int nkv, int splits, int B, float sc, cudaStream_t stream)
 {
     constexpr int HD = 512, TK = 16, HSPLIT = 4;
@@ -242,13 +248,15 @@ static void launch_hmma(
     }
     int total = nkv * splits * B;
     int8_verify_hmma_kernel<HD, TK, NQ, HSPLIT><<<total, (NQ / 16) * HSPLIT * 32, smem, stream>>>(
-        q, k8, v8, ks, vs, po, pl, kvl, row_map, depth, qlen, nq, nkv, splits, B, sc);
+        q, k8, v8, ks, vs, po, pl, kvl, row_map, page_table, pt_stride,
+        depth, qlen, nq, nkv, splits, B, sc);
 }
 
 void int8_attn_hmma_cuda(
     const half* q, const int8_t* k_i8, const int8_t* v_i8,
     const half* k_scale, const half* v_scale, half* o,
     float* po, float* pl, const int* kv_len_dev, const int* row_map,
+    const int* page_table, int pt_stride,
     int depth, int batch_size, int q_len, int num_qo_heads, int num_kv_heads,
     int num_splits, float sm_scale, int head_dim, cudaStream_t stream)
 {
@@ -258,10 +266,12 @@ void int8_attn_hmma_cuda(
     float scale_log2e = sm_scale * 1.4426950408889634f;
     if (nq_rt == 16)
         launch_hmma<16>(q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+                        page_table, pt_stride,
                         depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
                         scale_log2e, stream);
     else if (nq_rt == 32)
         launch_hmma<32>(q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+                        page_table, pt_stride,
                         depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
                         scale_log2e, stream);
     else

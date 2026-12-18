@@ -4,6 +4,7 @@ import os
 import torch
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.tensor_p import BROADCAST_KV
+from exllamav2.kv_pool import PoolError
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -184,20 +185,26 @@ def kv_quant_pair(kq, vq, ks, vs, hd: int):
 
 
 def kvq_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
-                  kv_heads, head_dim, row_map=None):
-    """Graph-safe write of new projection rows into quantized KV storage."""
+                  kv_heads, head_dim, row_map=None,
+                  page_table=None, pt_stride=0, max_seq_len=0):
+    """Graph-safe write of new projection rows into quantized KV storage.
+    page_table (device int32 [batch, pt_stride]) selects unified-pool addressing;
+    max_seq_len is the logical depth cap (arenas' size(1) is the page size)."""
     from exllamav2.ext import exllamav2_ext as ext_c
+    _pt = page_table if page_table is not None else none_tensor
     if not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.kv_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
                            kv_heads, head_dim,
                            row_map if row_map is not None else none_tensor,
-                           kv_i8_group(ks, head_dim, kq))
+                           kv_i8_group(ks, head_dim, kq),
+                           _pt, pt_stride, max_seq_len)
     else:
         ext_c.kvq_quant_new(src_k, src_v, kq, vq,
                             ks if ks is not None else none_tensor,
                             vs if vs is not None else none_tensor,
                             pos, batch_size, q_len, kv_heads, head_dim,
-                            row_map if row_map is not None else none_tensor)
+                            row_map if row_map is not None else none_tensor,
+                            _pt, pt_stride, max_seq_len)
 
 
 def kvq_quant_chunk(src_k, src_v, kq, vq, ks, vs, dst_row, n, kv_heads, head_dim):
@@ -212,55 +219,88 @@ def kvq_quant_chunk(src_k, src_v, kq, vq, ks, vs, dst_row, n, kv_heads, head_dim
                               dst_row, n, kv_heads, head_dim)
 
 
-def kvq_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n, kv_heads, head_dim):
+def kv_write_paged(src_k, src_v, cache_k, cache_v, pos, page_table, pt_stride,
+                   batch_size, q_len, kv_heads, head_dim, max_seq_len, page_size=128):
+    """Unified-pool fp16 write: arena [num_pages, page_size, kvh, hd], logical->
+    physical via the slot's device page table (graph-safe: pos AND table content
+    read at replay). Row-path kv_write is untouched."""
     from exllamav2.ext import exllamav2_ext as ext_c
+    ext_c.kv_write_paged(src_k, src_v, cache_k, cache_v, pos, page_table,
+                         pt_stride, page_size, batch_size, q_len, kv_heads,
+                         head_dim, max_seq_len)
+
+
+def kv_quant_new_paged(src_k, src_v, kq, vq, ks, vs, pos, page_table, pt_stride,
+                       batch_size, q_len, kv_heads, head_dim, max_seq_len,
+                       group_size=0, page_size=128):
+    """Unified-pool INT8-primary write (legacy symmetric int8/int8 pair). Same
+    quantization math as kv_quant_new; stripes+scales land via the page table."""
+    from exllamav2.ext import exllamav2_ext as ext_c
+    ext_c.kv_quant_new_paged(src_k, src_v, kq, vq, ks, vs, pos, page_table,
+                             pt_stride, page_size, batch_size, q_len, kv_heads,
+                             head_dim, max_seq_len, group_size)
+
+
+def kvq_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n, kv_heads, head_dim,
+                page_table=None, pt_stride=0):
+    from exllamav2.ext import exllamav2_ext as ext_c
+    _pt = page_table if page_table is not None else none_tensor
     if not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.kv_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n,
-                         kv_heads, head_dim, kv_i8_group(ks, head_dim, kq))
+                         kv_heads, head_dim, kv_i8_group(ks, head_dim, kq),
+                         _pt, pt_stride)
     else:
         ext_c.kvq_dequant(kq, vq,
                           ks if ks is not None else none_tensor,
                           vs if vs is not None else none_tensor,
-                          dst_k, dst_v, start, n, kv_heads, head_dim)
+                          dst_k, dst_v, start, n, kv_heads, head_dim,
+                          _pt, pt_stride)
 
 
 def kvq_decode(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size,
                num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
-               row_map=None, window=0):
+               row_map=None, window=0, page_table=None, pt_stride=0, max_seq_len=0):
     """q_len=1 decode. Legacy symmetric int8 keeps the verified int8_decode
-    kernel; any other precision / a sliding window takes the generic kernel."""
+    kernel; any other precision / a sliding window takes the generic kernel.
+    page_table selects unified-pool addressing (both dispatches)."""
     from exllamav2.ext import exllamav2_ext as ext_c
     _rm = row_map if row_map is not None else none_tensor
+    _pt = page_table if page_table is not None else none_tensor
     if not window and not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size,
                           num_qo_heads, num_kv_heads, num_splits, sm_scale,
-                          head_dim, _rm, kv_i8_group(ks, head_dim, kq))
+                          head_dim, _rm, kv_i8_group(ks, head_dim, kq),
+                          _pt, pt_stride, max_seq_len)
     else:
         kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, 1,
                  num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
-                 _rm, window=window)
+                 _rm, window=window, page_table=_pt, pt_stride=pt_stride,
+                 max_seq_len=max_seq_len)
 
 
 def kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, q_len,
              num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
-             row_map=None, window=0):
+             row_map=None, window=0, page_table=None, pt_stride=0, max_seq_len=0):
     """Split-KV attention over quantized K/V (decode q_len=1, verify q_len>1).
     Symmetric int8/int8 without a window dispatches to the legacy fast kernel;
-    every other combination (q6, int4, mixed precision, SWA ring) uses kvq."""
+    every other combination (q6, int4, mixed precision, SWA ring) uses kvq.
+    page_table selects unified-pool addressing (both dispatches)."""
     from exllamav2.ext import exllamav2_ext as ext_c
     _rm = row_map if row_map is not None else none_tensor
+    _pt = page_table if page_table is not None else none_tensor
     if not window and not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.int8_attn_fast(q, kq, vq, ks, vs, o, po, pl, kv_len_dev,
                              batch_size, q_len, num_qo_heads, num_kv_heads,
                              num_splits, sm_scale, head_dim, _rm,
-                             kv_i8_group(ks, head_dim, kq))
+                             kv_i8_group(ks, head_dim, kq),
+                             _pt, pt_stride, max_seq_len)
     else:
         ext_c.kvq_attn(q, kq, vq,
                        ks if ks is not None else none_tensor,
                        vs if vs is not None else none_tensor,
                        o, po, pl, kv_len_dev, batch_size, q_len,
                        num_qo_heads, num_kv_heads, num_splits, sm_scale,
-                       head_dim, _rm, window)
+                       head_dim, _rm, window, _pt, pt_stride, max_seq_len)
 
 
 class ExLlamaV2CacheBase:
@@ -2996,3 +3036,469 @@ class ExLlamaV2Cache_TP(ExLlamaV2CacheBase):
         self.current_seq_len = 0
         self.window_beg = 0
         self.end_prefill_staging()
+
+
+# ===================================================================== unified
+# paged KV pool (EXL2_KV_POOL / model.unified_kv_cache, opt-in).
+#
+# One shared physical page pool replaces the static per-slot rows: arenas of
+# (num_pages, 128, kvh, hd) per (layer, side) at the configured precision, and
+# per-slot logical->physical page tables. Idle lineages stay GPU-resident in
+# the pool, attachable by ANY slot of the same tenant (kv_pool.LineageRegistry
+# enforces salt + LoRA isolation; pages carry ownership tags, freed pages are
+# zeroed on cross-tenant realloc).
+#
+# Arena groups: "full" (full-attention layers, pool_tokens capacity) and "swa"
+# (sliding layers, ring geometry x (max_batch + idle lineage cap)). All layers
+# in a group share ONE logical page id space (allocated in lockstep), so one
+# page table per slot per group serves every layer of that group.
+#
+# Graph contract: arena tensors + device page-table buffers are allocated ONCE
+# at load and never reallocated (captured kernels bake their addresses); page
+# table CONTENT is refreshed per step on the TP stream (proven by
+# mtp/paged_kv_test.py: scattered ids + growth + reshuffle across replays).
+# =====================================================================
+
+class ExLlamaV2Cache_Paged:
+    """Unified paged KV cache. Interface mirrors the row caches' consumption
+    surface (key_states/value_states/kv_i8/seq_lens/window_begs) so the TP and
+    attention paths can branch on `cache.paged` with minimal churn."""
+
+    paged = True
+
+    def __init__(
+        self,
+        model: ExLlamaV2,
+        batch_size: int = 1,
+        max_seq_len: int = -1,
+        pool_tokens: int = -1,
+        idle_lineages: int = 8,
+        page_size: int = 128,
+        fixed_device: int | None = None,
+    ):
+        from exllamav2.kv_pool import PageArena, LineageRegistry, PoolError
+
+        cfg = model.config
+        self.model = model
+        self.page_size = page_size
+        self.batch_size = batch_size
+        self.fixed_device = fixed_device
+        dev = fixed_device if fixed_device is not None else 0
+        self.device = dev
+
+        if max_seq_len == -1:
+            max_seq_len = cfg.max_seq_len
+        self.max_seq_len = ((max_seq_len + page_size - 1) // page_size) * page_size
+        # Pool capacity = the TOTAL token budget (row mode: max_seq_len*batch).
+        self.pool_tokens = pool_tokens if pool_tokens > 0 else self.max_seq_len * batch_size
+        self.pool_tokens = ((self.pool_tokens + page_size - 1) // page_size) * page_size
+        self.idle_lineages = idle_lineages
+
+        self.sliding_window = cfg.sliding_window
+        overp = cfg.sliding_window_overp
+        if overp is None:
+            overp = max(2 * page_size, cfg.max_input_len)
+        self.sliding_window_overp = overp
+        raw = self.sliding_window + overp
+        self.kv_state_size = ((raw + page_size - 1) // page_size) * page_size
+
+        self.num_hidden_layers = cfg.num_hidden_layers
+        self.layer_head_dims = []
+        self.layer_num_kv_heads = []
+        self.is_swa_layer = []
+        for i in range(self.num_hidden_layers):
+            hd, _, kvh, is_full = cfg.get_layer_attn_geometry(i)
+            self.layer_head_dims.append(hd)
+            self.layer_num_kv_heads.append(kvh)
+            self.is_swa_layer.append(not is_full and self.sliding_window > 0)
+
+        # Precision resolution: identical rules to ExLlamaV2Cache_SWA.
+        _legacy_i8 = os.environ.get("EXL2_KV_INT8", "0") != "0"
+        _full, _swa = kv_resolve_modes("EXL2_KV", "EXL2_KV_SWA", _legacy_i8)
+        _quant = (_full != (16, 16)) or (_swa != (16, 16))
+        if _quant and getattr(cfg, "attn_logit_softcapping", None):
+            _full = _swa = (16, 16)
+        if _quant:
+            _per_layer_geo = bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False))
+            _fused_fp16 = (not _per_layer_geo and cfg.head_dim in (256, 512)
+                           and not cfg.use_qk_norm)
+            if _fused_fp16:
+                _full = _swa = (16, 16)
+        self.kv_modes_full = _full
+        self.kv_modes_swa = _swa
+        self.int8_primary = (_full != (16, 16))
+        self.int8_shadow = self.int8_primary
+        self.swa_quant = (_swa != (16, 16))
+
+        self.kv_bits = {}
+        self.kv_i8 = {}
+        self._kv_persist = {}
+        self.key_states = [None] * self.num_hidden_layers
+        self.value_states = [None] * self.num_hidden_layers
+
+        # Arena page counts. Full group: the whole pool. SWA group: ring depth
+        # per active slot + per retained idle lineage (windows are shallow).
+        self.max_pages_seq = self.max_seq_len // page_size
+        self.ring_pages = self.kv_state_size // page_size
+        self.num_pages_full = self.pool_tokens // page_size
+        self.num_pages_swa = self.ring_pages * (batch_size + idle_lineages)
+        self.arenas = {
+            "full": PageArena("full", self.num_pages_full, page_size),
+            "swa": PageArena("swa", self.num_pages_swa, page_size),
+        }
+        self.registry = LineageRegistry(self.arenas)
+
+        # Per-layer arena tensors (stable addresses; never reallocated).
+        for i in range(self.num_hidden_layers):
+            kvh = self.layer_num_kv_heads[i]
+            if kvh <= 0:
+                self.kv_bits[i] = (16, 16)
+                continue
+            hd = self.layer_head_dims[i]
+            bits = self.kv_modes_swa if self.is_swa_layer[i] else self.kv_modes_full
+            if hd not in (64, 128, 256, 512):
+                bits = (16, 16)
+            self.kv_bits[i] = bits
+            npages = self.num_pages_swa if self.is_swa_layer[i] else self.num_pages_full
+            kb, vb = bits
+            kq = torch.zeros(kv_storage_shape(npages, page_size, kvh, hd, kb),
+                             dtype=kv_storage_dtype(kb), device=dev).contiguous()
+            vq = torch.zeros(kv_storage_shape(npages, page_size, kvh, hd, vb),
+                             dtype=kv_storage_dtype(vb), device=dev).contiguous()
+            kss = kv_scale_shape(npages, page_size, kvh, hd, kb)
+            vss = kv_scale_shape(npages, page_size, kvh, hd, vb)
+            ks = torch.zeros(kss, dtype=torch.half, device=dev).contiguous() if kss else None
+            vs = torch.zeros(vss, dtype=torch.half, device=dev).contiguous() if vss else None
+            self.kv_i8[i] = (kq, vq, ks, vs)
+            self._kv_persist[i] = (kb == 16, vb == 16)
+            if kb == 16:
+                self.key_states[i] = kq
+            if vb == 16:
+                self.value_states[i] = vq
+
+        # Per-slot bookkeeping (same surface as _RankCacheView).
+        self.seq_lens = [0] * batch_size
+        self.window_begs = [0] * batch_size
+        self.current_seq_len = 0
+        self.window_beg = 0
+        self.lora_ids = [0] * batch_size
+        self._slot_lineage = [None] * batch_size   # lineage id bound per slot
+        self._slot_salt = [""] * batch_size
+        self._slot_lora = [0] * batch_size
+        # Host page tables: logical page -> physical page id, per slot/group.
+        self.pt_full = [[] for _ in range(batch_size)]
+        self.pt_swa = [[] for _ in range(batch_size)]
+        # Device page-table buffers (stable addresses; kernels read at replay).
+        self.pt_full_dev = torch.zeros((batch_size, self.max_pages_seq), dtype=torch.int32, device=dev)
+        self.pt_swa_dev = torch.zeros((batch_size, self.ring_pages), dtype=torch.int32, device=dev)
+
+        # Quantized-write scratch: one bounded row per (layer, side) reused by
+        # kvq_quant_new (the verified row-linear quantizer), then scattered to
+        # arena pages. P2 fuses this into a page-aware kernel.
+        self._q_scratch_depth = max(page_size, getattr(cfg, "max_input_len", 2048)) + page_size
+        self._q_scratch = {}
+
+        # Per-slot fp16 prefill staging for quantized sides (transient), same
+        # contract as the SWA cache: row -> {layer: (1, depth, kvh, hd)}.
+        self._i8_stage_k = {}
+        self._i8_stage_v = {}
+        self._i8_stage_fill = [0] * batch_size
+        self._i8_stage_rows = set()
+        self._i8_stage_depth = {}
+        self._swa_stage_done = set()
+        self._lazy_staging = os.environ.get("EXL2_KV_LAZY_STAGING", "1") != "0"
+
+    # ---------------------------------------------------------------- lineage
+
+    def group_of(self, layer: int) -> str:
+        return "swa" if self.is_swa_layer[layer] else "full"
+
+    def pages_for(self, n_tokens: int, group: str) -> int:
+        depth = self.kv_state_size if group == "swa" else self.pool_tokens
+        return min((n_tokens + self.page_size - 1) // self.page_size, depth // self.page_size)
+
+    def bind_lineage(self, slot: int, lid, ids, pos, salt, lora_id,
+                     window_beg: int = 0, prompt_boundary: int = 0, meta=None):
+        """Create (or attach) a lineage and bind it to a slot. The slot's page
+        tables are built ONLY from the lineage's owned pages (salt+lora gated
+        by the registry). Returns the lineage, or None on capacity shortfall."""
+        lin = self.registry.lineages.get(lid)
+        if lin is None:
+            n_full = self.pages_for(pos, "full")
+            n_swa = self.pages_for(max(0, pos - window_beg), "swa") if self.sliding_window > 0 else 0
+            lin = self.registry.create(lid, ids, pos, salt, lora_id,
+                                       {"full": n_full, "swa": n_swa},
+                                       window_beg, prompt_boundary, meta)
+            if lin is None:
+                return None
+            self.zero_dirty(lin)
+        self.registry.attach(lid, slot, salt, lora_id)
+        self._slot_lineage[slot] = lid
+        self._slot_salt[slot] = salt
+        self._slot_lora[slot] = lora_id
+        self.seq_lens[slot] = pos
+        self.window_begs[slot] = window_beg
+        self.lora_ids[slot] = lora_id
+        self._refresh_tables(slot)
+        return lin
+
+    def grow(self, slot: int, new_pos: int):
+        """Extend the bound lineage's page allocation to cover new_pos (and the
+        SWA window fill). On-demand pool allocation — the replacement for the
+        row cache's preallocated full depth. Raises on capacity shortfall (the
+        scheduler evicts idle lineages first)."""
+        lid = self._slot_lineage[slot]
+        if lid is None:
+            raise PoolError("grow on unbound slot")
+        lin = self.registry.lineages[lid]
+        for group, need in (
+            ("full", self.pages_for(new_pos, "full")),
+            ("swa", self.pages_for(min(max(0, new_pos - self.window_begs[slot]),
+                                       self.kv_state_size), "swa")
+             if self.sliding_window > 0 else 0),
+        ):
+            have = len(lin.pages.get(group, []))
+            if need <= have:
+                continue
+            arena = self.arenas[group]
+            res = arena.alloc(need - have, lid, lin.salt, lin.lora_id)
+            if res is None:
+                raise PoolError(f"pool capacity exhausted growing {group} "
+                                f"({need - have} pages); evict idle lineages")
+            ps, dirty = res
+            if dirty:
+                idx = torch.tensor(dirty, dtype=torch.long, device=self.device)
+                for i in range(self.num_hidden_layers):
+                    if self.layer_num_kv_heads[i] > 0 and self.group_of(i) == group:
+                        for t in self.kv_i8[i]:
+                            if t is not None:
+                                t.index_fill_(0, idx, 0)
+            for _ in lin.attached:
+                arena.incref(ps)
+            lin.pages.setdefault(group, []).extend(ps)
+        lin.pos = new_pos
+        self.seq_lens[slot] = new_pos
+        self._refresh_tables(slot)
+
+    def unbind_slot(self, slot: int, keep_lineage: bool = True):
+        lid = self._slot_lineage[slot]
+        if lid is not None:
+            self.registry.detach(lid, slot)
+            if not keep_lineage:
+                self.registry.remove(lid)
+        self._slot_lineage[slot] = None
+        self.pt_full[slot] = []
+        self.pt_swa[slot] = []
+        self.seq_lens[slot] = 0
+        self.window_begs[slot] = 0
+        self._sync_device_tables(slot)
+
+    def zero_dirty(self, lin):
+        """Zero pages reported dirty by the allocator (cross-tenant realloc).
+        Defense in depth: a freed page's old tenant bytes never become readable
+        by a new tenant even through a stale-reference bug."""
+        for key, pages in lin.meta.get("dirty_pages", {}).items():
+            if not pages:
+                continue
+            idx = torch.tensor(pages, dtype=torch.long, device=self.device)
+            for i in range(self.num_hidden_layers):
+                if self.layer_num_kv_heads[i] <= 0 or self.group_of(i) != key:
+                    continue
+                for t in self.kv_i8[i]:
+                    if t is not None:
+                        t.index_fill_(0, idx, 0)
+        lin.meta["dirty_pages"] = {}
+
+    def _refresh_tables(self, slot: int):
+        lid = self._slot_lineage[slot]
+        if lid is None:
+            self.pt_full[slot] = []
+            self.pt_swa[slot] = []
+        else:
+            self.pt_full[slot] = self.registry.page_table(lid, "full")
+            self.pt_swa[slot] = self.registry.page_table(lid, "swa")
+        self._sync_device_tables(slot)
+
+    def _sync_device_tables(self, slot: int):
+        for host, dev_buf in ((self.pt_full[slot], self.pt_full_dev),
+                              (self.pt_swa[slot], self.pt_swa_dev)):
+            n = min(len(host), dev_buf.shape[1])
+            dev_buf[slot].zero_()
+            if n:
+                dev_buf[slot, :n].copy_(torch.tensor(host[:n], dtype=torch.int32,
+                                                     device=self.device))
+
+    def sync_all_device_tables(self):
+        for r in range(self.batch_size):
+            self._sync_device_tables(r)
+
+    # ---------------------------------------------------------------- writes
+
+    def _scatter_range(self, arena: torch.Tensor, table: list, start: int, n: int,
+                       src: torch.Tensor):
+        """Copy src[0, :n] (contiguous logical tokens) into arena pages via the
+        slot's page table. Page-granular chunks; tail partial page masked by n."""
+        page = self.page_size
+        done = 0
+        while done < n:
+            lp = (start + done) // page
+            off = (start + done) % page
+            take = min(page - off, n - done)
+            phys = table[lp]
+            arena[phys, off:off + take].copy_(src[0, done:done + take])
+            done += take
+
+    def _gather_range(self, arena: torch.Tensor, table: list, start: int, n: int,
+                       dst: torch.Tensor):
+        page = self.page_size
+        done = 0
+        while done < n:
+            lp = (start + done) // page
+            off = (start + done) % page
+            take = min(page - off, n - done)
+            phys = table[lp]
+            dst[0, done:done + take].copy_(arena[phys, off:off + take])
+            done += take
+
+    def _q_scratch_for(self, i: int):
+        """Bounded paired scratch row (both sides at their configured bits) for
+        the verified row-linear quantizer; written at offset 0, then scattered
+        to arena pages. P2 fuses quantize+scatter into one page-aware kernel."""
+        s = self._q_scratch.get(i)
+        if s is None:
+            kb, vb = self.kv_bits[i]
+            kvh, hd = self.layer_num_kv_heads[i], self.layer_head_dims[i]
+            d = self._q_scratch_depth
+            def side(bits):
+                q = torch.zeros(kv_storage_shape(1, d, kvh, hd, bits),
+                                dtype=kv_storage_dtype(bits), device=self.device)
+                ss = kv_scale_shape(1, d, kvh, hd, bits)
+                sc = torch.zeros(ss, dtype=torch.half, device=self.device) if ss else None
+                return q, sc
+            s = (*side(kb), *side(vb))
+            self._q_scratch[i] = s
+        return s
+
+    def write_kv(self, slot: int, layer: int, k: torch.Tensor, v: torch.Tensor,
+                 pos: int, q_len: int):
+        """Eager K/V write for one slot's chunk. fp16 sides scatter directly;
+        quantized layers quantize through the verified row-linear kernel into a
+        bounded scratch (one paired call, exactly the production write path),
+        then scatter stripes+scales to the slot's pages."""
+        group = self.group_of(layer)
+        table = self.pt_swa[slot] if group == "swa" else self.pt_full[slot]
+        rel = pos - self.window_begs[slot] if group == "swa" else pos
+        kq, vq, ks, vs = self.kv_i8[layer]
+        pk, pv = self._kv_persist[layer]
+        if pk and pv:
+            self._scatter_range(kq, table, rel, q_len, k)
+            self._scatter_range(vq, table, rel, q_len, v)
+            return
+        sqk, ssk, sqv, ssv = self._q_scratch_for(layer)
+        kvq_quant_new(k, v, sqk, sqv, ssk, ssv,
+                      torch.tensor([0], dtype=torch.int32, device=self.device),
+                      1, q_len, self.layer_num_kv_heads[layer], self.layer_head_dims[layer],
+                      None)
+        self._scatter_range(kq, table, rel, q_len, sqk)
+        if ssk is not None:
+            self._scatter_range(ks, table, rel, q_len, ssk)
+        self._scatter_range(vq, table, rel, q_len, sqv)
+        if ssv is not None:
+            self._scatter_range(vs, table, rel, q_len, ssv)
+
+    def gather_kv(self, slot: int, layer: int, start: int, n: int):
+        """Gather a logical range into a fresh contiguous (1, n, kvh, hd) tensor
+        (fp16 side) or (stripes, scales) tuple at storage precision. Transient
+        eager path — graph mode reads arenas directly via page tables (P2)."""
+        group = self.group_of(layer)
+        table = self.pt_swa[slot] if group == "swa" else self.pt_full[slot]
+        rel = start - self.window_begs[slot] if group == "swa" else start
+        kq, vq, ks, vs = self.kv_i8[layer]
+        kvh, hd = self.layer_num_kv_heads[layer], self.layer_head_dims[layer]
+        kb, vb = self.kv_bits[layer]
+        out = []
+        for q, s, bits in ((kq, ks, kb), (vq, vs, vb)):
+            t = torch.empty(kv_storage_shape(1, n, kvh, hd, bits),
+                            dtype=kv_storage_dtype(bits), device=self.device)
+            self._gather_range(q, table, rel, n, t)
+            if s is not None:
+                sc = torch.empty(kv_scale_shape(1, n, kvh, hd, bits),
+                                 dtype=torch.half, device=self.device)
+                self._gather_range(s, table, rel, n, sc)
+                out.append((t, sc))
+            else:
+                out.append(t)
+        return out[0], out[1]
+
+    # ---------------------------------------------------------------- SWA ring
+
+    def swa_shift(self, slot: int, shift: int):
+        """Page-granular ring rotation: drop the oldest shift/page_size window
+        pages, append fresh ones, rotate the page table. Replaces the row
+        cache's physical memmove (shift_ring_row) with O(pages) table work.
+        Deterministic per rank (same inputs -> same table), zero traffic."""
+        page = self.page_size
+        assert shift % page == 0 and 0 < shift < self.kv_state_size
+        lid = self._slot_lineage[slot]
+        lin = self.registry.lineages[lid]
+        sp = shift // page
+        old = lin.pages["swa"]
+        dropped, kept = old[:sp], old[sp:]
+        arena = self.arenas["swa"]
+        res = arena.alloc(sp, lid, lin.salt, lin.lora_id)
+        if res is None:
+            raise RuntimeError("SWA rotation: no free window pages (evict idle lineages)")
+        fresh, dirty = res
+        if dirty:
+            idx = torch.tensor(dirty, dtype=torch.long, device=self.device)
+            for i in range(self.num_hidden_layers):
+                if self.layer_num_kv_heads[i] > 0 and self.is_swa_layer[i]:
+                    for t in self.kv_i8[i]:
+                        if t is not None:
+                            t.index_fill_(0, idx, 0)
+        lin.pages["swa"] = kept + fresh
+        # Refs: the lineage base ref + one per attached slot. Fresh pages were
+        # allocated with the base ref only; attached slots gain theirs here.
+        n_attached = len(lin.attached)
+        for _ in range(1 + n_attached):
+            arena.decref(dropped)
+        for _ in range(n_attached):
+            arena.incref(fresh)
+        self.window_begs[slot] += shift
+        self._refresh_tables(slot)
+
+    # ---------------------------------------------------------------- bookkeeping
+
+    def truncate(self, slot: int, pos: int):
+        """Bookkeeping-only rewind (unread tail ignored via seq_len), same
+        contract as truncate_row. Pages stay owned (the lineage may extend)."""
+        self.seq_lens[slot] = pos
+        if self.sliding_window > 0:
+            self.window_begs[slot] = min(self.window_begs[slot], pos)
+        lid = self._slot_lineage[slot]
+        if lid is not None:
+            self.registry.lineages[lid].pos = pos
+
+    def reset_slot(self, slot: int):
+        self.unbind_slot(slot, keep_lineage=False)
+
+    def reset(self):
+        for r in range(self.batch_size):
+            self.reset_slot(r)
+        self.current_seq_len = 0
+        self.window_beg = 0
+
+    def all_tensors(self):
+        ts = [self.pt_full_dev, self.pt_swa_dev]
+        for i in range(self.num_hidden_layers):
+            ts += [t for t in self.kv_i8.get(i, ()) if t is not None]
+        return ts
+
+    def footprint(self):
+        return sum(t.numel() * t.element_size() for t in self.all_tensors())
+
+    def stats(self):
+        s = self.registry.stats()
+        s["pool_tokens"] = self.pool_tokens
+        s["max_seq_len"] = self.max_seq_len
+        return s

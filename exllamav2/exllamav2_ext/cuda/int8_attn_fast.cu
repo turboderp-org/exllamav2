@@ -1,5 +1,6 @@
 #include "int8_attn_fast.cuh"
 #include "int8_decode.cuh"
+#include "kv_paged.cuh"
 
 // Fast INT8 KV attention (decode q_len=1 AND verify q_len>1 in one kernel).
 //
@@ -41,6 +42,8 @@ int8_attn_fast_kernel
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth,
     int q_len,
     int num_qo_heads,
@@ -90,10 +93,11 @@ int8_attn_fast_kernel
     for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
-    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const int8_t* kbase = k_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD + d0;
+    const int8_t* vbase = v_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD + d0;
+    const half* skbase = k_scale + (rowoff * num_kv_heads + kvh) * ng + gidx;
+    const half* svbase = v_scale + (rowoff * num_kv_heads + kvh) * ng + gidx;
     const long sstride = (long)num_kv_heads * ng;
 
     for (int key = kv_begin; key < kv_end; key += U)
@@ -106,12 +110,13 @@ int8_attn_fast_kernel
         {
             if (u < nu)
             {
-                const int8_t* kp = kbase + (long)(key + u) * num_kv_heads * HD;
-                const int8_t* vp = vbase + (long)(key + u) * num_kv_heads * HD;
+                const long ko = kv_paged_key(page_table, pt_stride, b, key + u, 0);  // base pointers already carry rowoff
+                const int8_t* kp = kbase + ko * num_kv_heads * HD;
+                const int8_t* vp = vbase + ko * num_kv_heads * HD;
                 int8_load_dims<DPL>(kr[u], kp);
                 int8_load_dims<DPL>(vr[u], vp);
-                sk[u] = __half2float(skbase[(long)(key + u) * sstride]);
-                sv[u] = __half2float(svbase[(long)(key + u) * sstride]);
+                sk[u] = __half2float(skbase[ko * sstride]);
+                sv[u] = __half2float(svbase[ko * sstride]);
             }
         }
         // U independent dot products; the shfl chains interleave (MLP).
@@ -182,6 +187,8 @@ int8_attn_gqa_kernel
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth,
     int num_qo_heads,
     int num_kv_heads,
@@ -224,10 +231,11 @@ int8_attn_gqa_kernel
     for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD;
-    const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD;
-    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
-    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const int8_t* kbase = k_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD;
+    const int8_t* vbase = v_i8 + rowoff * num_kv_heads * HD + (long)kvh * HD;
+    const half* skbase = k_scale + rowoff * num_kv_heads + kvh;
+    const half* svbase = v_scale + rowoff * num_kv_heads + kvh;
     const long sstride = num_kv_heads;
 
     int buf = 0;
@@ -242,9 +250,10 @@ int8_attn_gqa_kernel
             int4 zk = make_int4(0, 0, 0, 0);
             if (key < nu)
             {
-                zk = *((const int4*)(kbase + (long)(t0 + key) * num_kv_heads * HD + (off % HD)));
+                const long ko = kv_paged_key(page_table, pt_stride, b, t0 + key, 0);  // base pointers already carry rowoff
+                zk = *((const int4*)(kbase + ko * num_kv_heads * HD + (off % HD)));
                 *((int4*)&sk[buf][off]) = zk;
-                zk = *((const int4*)(vbase + (long)(t0 + key) * num_kv_heads * HD + (off % HD)));
+                zk = *((const int4*)(vbase + ko * num_kv_heads * HD + (off % HD)));
                 *((int4*)&sv[buf][off]) = zk;
             }
             else
@@ -255,8 +264,9 @@ int8_attn_gqa_kernel
         }
         for (int i = tid; i < T; i += blockDim.x)
         {
-            ssk[buf][i] = i < nu ? skbase[(long)(t0 + i) * sstride] : __float2half(0.0f);
-            ssv[buf][i] = i < nu ? svbase[(long)(t0 + i) * sstride] : __float2half(0.0f);
+            const long ko = kv_paged_key(page_table, pt_stride, b, t0 + i, 0);  // base pointers already carry rowoff
+            ssk[buf][i] = i < nu ? skbase[ko * sstride] : __float2half(0.0f);
+            ssv[buf][i] = i < nu ? svbase[ko * sstride] : __float2half(0.0f);
         }
         __syncthreads();
 
@@ -312,6 +322,8 @@ void int8_attn_fast_cuda
     float* pl,
     const int* kv_len_dev,
     const int* row_map,
+    const int* page_table,
+    int pt_stride,
     int depth,
     int batch_size,
     int q_len,
@@ -342,6 +354,7 @@ void int8_attn_fast_cuda
         #define GQA_LAUNCH(HDV, GV) \
             int8_attn_gqa_kernel<HDV, GV><<<ggrid, GV * 32, 0, stream>>> \
                 (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
+                 page_table, pt_stride, \
                  depth, num_qo_heads, num_kv_heads, num_splits, batch_size, scale_log2e)
         if (head_dim == 512)
         {
@@ -380,6 +393,7 @@ void int8_attn_fast_cuda
     {
         int8_attn_fast_kernel<512><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
              scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 512, stream);
@@ -388,6 +402,7 @@ void int8_attn_fast_cuda
     {
         int8_attn_fast_kernel<256><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
              scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 256, stream);
@@ -396,6 +411,7 @@ void int8_attn_fast_cuda
     {
         int8_attn_fast_kernel<128><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
              scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 128, stream);
@@ -404,6 +420,7 @@ void int8_attn_fast_cuda
     {
         int8_attn_fast_kernel<64><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             page_table, pt_stride,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
              scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 64, stream);

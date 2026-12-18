@@ -1,5 +1,6 @@
 #include "kvq.cuh"
 #include "int8_decode.cuh"
+#include "kv_paged.cuh"
 #include <cstdio>
 
 // Generic quantized KV: independent per-side precision (fp16 / int8 / q6 / int4).
@@ -238,6 +239,8 @@ __global__ void kvq_quant_new_kernel
     half* __restrict__ v_scale,
     const int32_t* __restrict__ pos,
     const int32_t* __restrict__ row_map,
+    const int32_t* __restrict__ page_table,
+    int pt_stride,
     int batch_size,
     int q_len,
     int kv_heads,
@@ -260,7 +263,8 @@ __global__ void kvq_quant_new_kernel
     if (dst_row >= dst_depth) return;
 
     const long soff = (((long) b * q_len + t) * kv_heads + head) * head_dim;
-    const long dbase = (((long) cache_b * dst_depth + dst_row) * kv_heads + head);
+    const long ko = kv_paged_key(page_table, pt_stride, b, dst_row, (long) cache_b * dst_depth);
+    const long dbase = ko * kv_heads + head;
     const long koff = dbase * (head_dim * KB / 8);
     const long voff = dbase * (head_dim * VB / 8);
     const long ksoff = dbase * ((k_group > 0 && k_group < head_dim) ? head_dim / k_group : 1);
@@ -327,6 +331,8 @@ __global__ void kvq_dequant_kernel
     const half* __restrict__ v_scale,
     half* __restrict__ dst_k,
     half* __restrict__ dst_v,
+    const int32_t* __restrict__ page_table,
+    int pt_stride,
     int start,
     int n,
     int kv_heads,
@@ -344,7 +350,8 @@ __global__ void kvq_dequant_kernel
     const int head = rem / head_dim;
     const int d = rem - head * head_dim;
 
-    const long dbase = ((long)(start + t) * kv_heads + head);
+    const long ko = kv_paged_key(page_table, pt_stride, 0, start + t, 0);
+    const long dbase = ko * kv_heads + head;
     const int kng = (k_group > 0 && k_group < head_dim) ? head_dim / k_group : 1;
     const int vng = (v_group > 0 && v_group < head_dim) ? head_dim / v_group : 1;
     const int kgs = (kng > 1) ? k_group : head_dim;
@@ -377,6 +384,8 @@ kvq_attn_kernel
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth,
     int q_len,
     int num_qo_heads,
@@ -445,14 +454,15 @@ kvq_attn_kernel
     for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    const long krow = (long) br * depth * num_kv_heads + kvh;
+    const long rowoff = page_table ? 0 : (long) br * depth;
+    const long krow = rowoff * num_kv_heads + kvh;
     const long vrow = krow;
     const uint8_t* kbase = (const uint8_t*) kq + krow * (HD * KB / 8);
     const uint8_t* vbase = (const uint8_t*) vq + vrow * (HD * VB / 8);
     const long kstride = (long) num_kv_heads * (HD * KB / 8);
     const long vstride = (long) num_kv_heads * (HD * VB / 8);
-    const half* skbase = k_scale ? k_scale + ((long) br * depth * num_kv_heads + kvh) * kng + kgidx : nullptr;
-    const half* svbase = v_scale ? v_scale + ((long) br * depth * num_kv_heads + kvh) * vng + vgidx : nullptr;
+    const half* skbase = k_scale ? k_scale + (rowoff * num_kv_heads + kvh) * kng + kgidx : nullptr;
+    const half* svbase = v_scale ? v_scale + (rowoff * num_kv_heads + kvh) * vng + vgidx : nullptr;
     const long skstride = (long) num_kv_heads * kng;
     const long svstride = (long) num_kv_heads * vng;
 
@@ -460,11 +470,12 @@ kvq_attn_kernel
     {
         typename KVQVal<KB>::type kr[DPL];
         typename KVQVal<VB>::type vr[DPL];
-        kvq_load_dims<KB, DPL>(kr, kbase + (long) key * kstride, d0);
-        kvq_load_dims<VB, DPL>(vr, vbase + (long) key * vstride, d0);
+        const long ko = kv_paged_key(page_table, pt_stride, b, key, 0);  // base pointers already carry rowoff
+        kvq_load_dims<KB, DPL>(kr, kbase + ko * kstride, d0);
+        kvq_load_dims<VB, DPL>(vr, vbase + ko * vstride, d0);
         float sk = 1.0f, sv = 1.0f;
-        if constexpr (KB != 16) sk = __half2float(skbase[(long) key * skstride]);
-        if constexpr (VB != 16) sv = __half2float(svbase[(long) key * svstride]);
+        if constexpr (KB != 16) sk = __half2float(skbase[ko * skstride]);
+        if constexpr (VB != 16) sv = __half2float(svbase[ko * svstride]);
 
         float s = 0.0f;
         #pragma unroll
@@ -515,6 +526,8 @@ kvq_attn_gqa_kernel
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth,
     int num_qo_heads,
     int num_kv_heads,
@@ -573,7 +586,8 @@ kvq_attn_gqa_kernel
     for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
     float m_i = -1e30f, l_i = 0.0f;
 
-    const long row = (long)br * depth * num_kv_heads + kvh;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const long row = rowoff * num_kv_heads + kvh;
     const uint8_t* kbase = (const uint8_t*)kq + row * RB;
     const uint8_t* vbase = (const uint8_t*)vq + row * RB;
     const long stride = (long)num_kv_heads * RB;
@@ -590,8 +604,9 @@ kvq_attn_gqa_kernel
             const int key = off / RB;
             if (key < nu)
             {
-                *((int4*)&sk[buf][off]) = *((const int4*)(kbase + (long)(t0 + key) * stride + (off % RB)));
-                *((int4*)&sv[buf][off]) = *((const int4*)(vbase + (long)(t0 + key) * stride + (off % RB)));
+                const long ko = kv_paged_key(page_table, pt_stride, b, t0 + key, 0);  // base pointers already carry rowoff
+                *((int4*)&sk[buf][off]) = *((const int4*)(kbase + ko * stride + (off % RB)));
+                *((int4*)&sv[buf][off]) = *((const int4*)(vbase + ko * stride + (off % RB)));
             }
             else
             {
@@ -603,8 +618,9 @@ kvq_attn_gqa_kernel
         {
             const int key = i / ng;
             const int g = i % ng;
-            ssk[buf][i] = (key < nu && skbase) ? skbase[(long)(t0 + key) * sstride + g] : __float2half(0.0f);
-            ssv[buf][i] = (key < nu && svbase) ? svbase[(long)(t0 + key) * sstride + g] : __float2half(0.0f);
+            const long ko = kv_paged_key(page_table, pt_stride, b, t0 + key, 0);  // base pointers already carry rowoff
+            ssk[buf][i] = (key < nu && skbase) ? skbase[ko * sstride + g] : __float2half(0.0f);
+            ssv[buf][i] = (key < nu && svbase) ? svbase[ko * sstride + g] : __float2half(0.0f);
         }
         __syncthreads();
 
@@ -668,7 +684,7 @@ kvq_attn_gqa_kernel
 
 #define KVQ_QUANT_NEW_CALL(A, KB, VB) \
     kvq_quant_new_kernel<KB, VB><<<blocks, 256, 0, stream>>>( \
-        src_k, src_v, kq, vq, k_scale, v_scale, pos, row_map, \
+        src_k, src_v, kq, vq, k_scale, v_scale, pos, row_map, page_table, pt_stride, \
         batch_size, q_len, kv_heads, head_dim, dst_depth, k_group, v_group)
 
 void kvq_quant_new_cuda
@@ -682,6 +698,8 @@ void kvq_quant_new_cuda
     half* v_scale,
     const int32_t* pos,
     const int32_t* row_map,
+    const int32_t* page_table,
+    int pt_stride,
     int batch_size,
     int q_len,
     int kv_heads,
@@ -738,7 +756,7 @@ void kvq_quant_chunk_cuda
 
 #define KVQ_DEQUANT_CALL(A, KB, VB) \
     kvq_dequant_kernel<KB, VB><<<blocks, threads, 0, stream>>>( \
-        kq, vq, k_scale, v_scale, dst_k, dst_v, \
+        kq, vq, k_scale, v_scale, dst_k, dst_v, page_table, pt_stride, \
         start, n, kv_heads, head_dim, k_group, v_group)
 
 void kvq_dequant_cuda
@@ -750,6 +768,8 @@ void kvq_dequant_cuda
     const half* v_scale,
     half* dst_k,
     half* dst_v,
+    const int32_t* page_table,
+    int pt_stride,
     int start,
     int n,
     int kv_heads,
@@ -773,7 +793,7 @@ void kvq_dequant_cuda
 
 #define KVQ_ATTN_CALL(HD, KB, VB) \
     kvq_attn_kernel<HD, KB, VB><<<grid, 128, 0, stream>>>( \
-        q, kq, vq, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
+        q, kq, vq, k_scale, v_scale, po, pl, kv_len_dev, row_map, page_table, pt_stride, \
         depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size, \
         scale_log2e, k_group, v_group, window)
 
@@ -789,6 +809,8 @@ void kvq_attn_cuda
     float* pl,
     const int* kv_len_dev,
     const int* row_map,
+    const int* page_table,
+    int pt_stride,
     int depth,
     int batch_size,
     int q_len,
@@ -828,6 +850,7 @@ void kvq_attn_cuda
             #define KVQ_GQA_CALL(HDV, BV, GV) \
                 kvq_attn_gqa_kernel<HDV, BV, GV><<<ggrid, GV * 32, 0, stream>>>( \
                     q, kq, vq, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
+                    page_table, pt_stride, \
                     depth, num_qo_heads, num_kv_heads, num_splits, batch_size, \
                     scale_log2e, k_group, window)
             #define KVQ_GQA_G(HDV, BV) \

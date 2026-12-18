@@ -1,5 +1,6 @@
 #include "int8_fa2.cuh"
 #include "int8_decode.cuh"
+#include "kv_paged.cuh"
 
 // FA2-style pipelined INT8 verify attention. HD templated (512 and 128); NQ =
 // (nq/nkv)*q_len must be a multiple of 16 (hd512: 16/32; hd128: 16/32/48 — Behemoth
@@ -85,6 +86,8 @@ int8_attn_fa2_kernel(
     float* __restrict__ pl,
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
+    const int* __restrict__ page_table,
+    int pt_stride,
     int depth, int q_len, int num_qo_heads, int num_kv_heads,
     int num_splits, int batch_size, float scale_log2e, int group_size)
 {
@@ -135,11 +138,12 @@ int8_attn_fa2_kernel(
     if (kv_end > kv_len0) kv_end = kv_len0;
 
     const long kstride = (long)num_kv_heads * HD;
-    const int8_t* kbase = k_i8 + ((long)br * depth) * kstride + (long)kvh * HD;
-    const int8_t* vbase = v_i8 + ((long)br * depth) * kstride + (long)kvh * HD;
+    const long rowoff = page_table ? 0 : (long)br * depth;
+    const int8_t* kbase = k_i8 + rowoff * kstride + (long)kvh * HD;
+    const int8_t* vbase = v_i8 + rowoff * kstride + (long)kvh * HD;
     const long sstride = (long)num_kv_heads * ng;
-    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng;
-    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng;
+    const half* skbase = k_scale + (rowoff * num_kv_heads + kvh) * ng;
+    const half* svbase = v_scale + (rowoff * num_kv_heads + kvh) * ng;
 
     // ---- Q into smem (row qi = h*q_len + r within this kv head's GQA group) ----
     {
@@ -188,14 +192,16 @@ int8_attn_fa2_kernel(
             int kk = c / (HD / 16);
             int off = (c % (HD / 16)) * 16;
             bool ok = kk < nu;
-            long g = (long)(key0 + (ok ? kk : 0)) * kstride + off;
+            long ko = kv_paged_key(page_table, pt_stride, b, key0 + (ok ? kk : 0), 0);  // base pointers already carry rowoff
+            long g = ko * kstride + off;
             fa2_cp16(Ks + buf * FA2_TK * HD + kk * HD + off, kbase + g, ok);
         }
         for (int i = tid; i < FA2_TK * ng; i += FA2_NW * 32)
         {
             int kk = i / ng, gr = i - kk * ng;
             bool ok = kk < nu;
-            ks_s[buf * FA2_TK * ng + i] = ok ? skbase[(long)(key0 + kk) * sstride + gr] : __float2half(0.0f);
+            long ko = kv_paged_key(page_table, pt_stride, b, key0 + kk, 0);  // base pointers already carry rowoff
+            ks_s[buf * FA2_TK * ng + i] = ok ? skbase[ko * sstride + gr] : __float2half(0.0f);
         }
     };
     auto issue_v = [&](int t)
@@ -207,14 +213,16 @@ int8_attn_fa2_kernel(
             int kk = c / (HD / 16);
             int off = (c % (HD / 16)) * 16;
             bool ok = kk < nu;
-            long g = (long)(key0 + (ok ? kk : 0)) * kstride + off;
+            long ko = kv_paged_key(page_table, pt_stride, b, key0 + (ok ? kk : 0), 0);  // base pointers already carry rowoff
+            long g = ko * kstride + off;
             fa2_cp16(Vs + kk * HD + off, vbase + g, ok);
         }
         for (int i = tid; i < FA2_TK * ng; i += FA2_NW * 32)
         {
             int kk = i / ng, gr = i - kk * ng;
             bool ok = kk < nu;
-            vs_s[i] = ok ? svbase[(long)(key0 + kk) * sstride + gr] : __float2half(0.0f);
+            long ko = kv_paged_key(page_table, pt_stride, b, key0 + kk, 0);  // base pointers already carry rowoff
+            vs_s[i] = ok ? svbase[ko * sstride + gr] : __float2half(0.0f);
         }
     };
 
@@ -429,6 +437,7 @@ template <int NQ, int HD>
 static void launch_fa2(
     const half* q, const int8_t* k8, const int8_t* v8, const half* ks, const half* vs,
     float* po, float* pl, const int* kvl, const int* row_map,
+    const int* page_table, int pt_stride,
     int depth, int qlen, int nq, int nkv, int splits, int B, float sc, int group_size,
     cudaStream_t stream)
 {
@@ -456,14 +465,15 @@ static void launch_fa2(
     }
     int total = nkv * splits * B;
     int8_attn_fa2_kernel<NQ, HD><<<total, FA2_NW * 32, smem, stream>>>(
-        q, k8, v8, ks, vs, po, pl, kvl, row_map, depth, qlen, nq, nkv, splits, B, sc,
-        group_size);
+        q, k8, v8, ks, vs, po, pl, kvl, row_map, page_table, pt_stride,
+        depth, qlen, nq, nkv, splits, B, sc, group_size);
 }
 
 void int8_attn_fa2_cuda(
     const half* q, const int8_t* k_i8, const int8_t* v_i8,
     const half* k_scale, const half* v_scale, half* o,
     float* po, float* pl, const int* kv_len_dev, const int* row_map,
+    const int* page_table, int pt_stride,
     int depth, int batch_size, int q_len, int num_qo_heads, int num_kv_heads,
     int num_splits, float sm_scale, int head_dim, int group_size, cudaStream_t stream)
 {
@@ -481,6 +491,7 @@ void int8_attn_fa2_cuda(
 
 #define FA2_LAUNCH(NQV, HDV) \
     launch_fa2<NQV, HDV>(q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
+                         page_table, pt_stride, \
                          depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size, \
                          scale_log2e, group_size, stream)
     if (head_dim == 512)

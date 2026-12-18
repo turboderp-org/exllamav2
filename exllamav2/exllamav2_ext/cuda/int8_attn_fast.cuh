@@ -21,6 +21,8 @@ void int8_attn_fast_cuda
     float* pl,
     const int* kv_len_dev,
     const int* row_map,
+    const int* page_table,   // unified pool: device logical->physical table (NULL = row mode)
+    int pt_stride,
     int depth,
     int batch_size,
     int q_len,

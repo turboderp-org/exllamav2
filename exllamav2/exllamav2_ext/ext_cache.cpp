@@ -92,7 +92,10 @@ void int8_decode
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -111,13 +114,19 @@ void int8_decode
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    int depth = (int) k_i8.size(1);
+    int depth = max_seq_len > 0 ? max_seq_len : (int) k_i8.size(1);
     const int32_t* row_map_ptr = NULL;
     if (row_map.defined() && !row_map.device().is_meta() && row_map.numel() > 0)
     {
         TORCH_CHECK_DTYPE(row_map, kInt);
         TORCH_CHECK(row_map.numel() >= batch_size, "int8_decode: row_map too short");
         row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    const int32_t* pt_ptr = NULL;
+    if (page_table.defined() && !page_table.device().is_meta() && page_table.numel() > 0)
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
     }
     int8_decode_cuda
     (
@@ -131,6 +140,7 @@ void int8_decode
         (float*) pl.data_ptr(),
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
+        pt_ptr, pt_stride,
         depth, batch_size, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim, group_size, stream
     );
@@ -157,7 +167,10 @@ void int8_verify
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -174,12 +187,18 @@ void int8_verify
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    int depth = (int) k_i8.size(1);
+    int depth = max_seq_len > 0 ? max_seq_len : (int) k_i8.size(1);
     const int32_t* row_map_ptr = NULL;
     if (row_map.defined() && !row_map.device().is_meta() && row_map.numel() > 0)
     {
         TORCH_CHECK_DTYPE(row_map, kInt);
         row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    const int32_t* pt_ptr = NULL;
+    if (page_table.defined() && !page_table.device().is_meta() && page_table.numel() > 0)
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
     }
     int8_verify_cuda
     (
@@ -193,6 +212,7 @@ void int8_verify
         (float*) pl.data_ptr(),
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
+        pt_ptr, pt_stride,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim, group_size, stream
     );
@@ -301,7 +321,9 @@ void kv_dequant
     int n,
     int kv_heads,
     int head_dim,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride
 )
 {
     TORCH_CHECK_DTYPE(k_i8, kChar);
@@ -313,6 +335,12 @@ void kv_dequant
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(k_i8));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t* pt_ptr = NULL;
+    if (page_table.defined() && !page_table.device().is_meta() && page_table.numel() > 0)
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
+    }
     kv_dequant_cuda
     (
         stream,
@@ -322,6 +350,7 @@ void kv_dequant
         (const half*) v_scale.data_ptr(),
         (half*) dst_k.data_ptr(),
         (half*) dst_v.data_ptr(),
+        pt_ptr, pt_stride,
         start, n, kv_heads, head_dim, group_size
     );
 }
@@ -347,7 +376,10 @@ void int8_attn_fast
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -364,13 +396,21 @@ void int8_attn_fast
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    int depth = (int) k_i8.size(1);
+    // Paged arenas are [num_pages, page_size, kvh, hd]: size(1) is the page size,
+    // so the logical depth cap comes from the caller (max_seq_len > 0).
+    int depth = max_seq_len > 0 ? max_seq_len : (int) k_i8.size(1);
     const int32_t* row_map_ptr = NULL;
     if (row_map.defined() && !row_map.device().is_meta() && row_map.numel() > 0)
     {
         TORCH_CHECK_DTYPE(row_map, kInt);
         TORCH_CHECK(row_map.numel() >= batch_size, "int8_attn_fast: row_map too short");
         row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    const int32_t* pt_ptr = NULL;
+    if (page_table.defined() && !page_table.device().is_meta() && page_table.numel() > 0)
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
     }
     int8_attn_fast_cuda
     (
@@ -384,6 +424,7 @@ void int8_attn_fast
         (float*) pl.data_ptr(),
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
+        pt_ptr, pt_stride,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim, group_size, stream
     );
@@ -412,7 +453,10 @@ void int8_attn_fa2
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int group_size
+    int group_size,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -429,13 +473,19 @@ void int8_attn_fa2
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    int depth = (int) k_i8.size(1);
+    int depth = max_seq_len > 0 ? max_seq_len : (int) k_i8.size(1);
     const int32_t* row_map_ptr = NULL;
     if (row_map.defined() && !row_map.device().is_meta() && row_map.numel() > 0)
     {
         TORCH_CHECK_DTYPE(row_map, kInt);
         TORCH_CHECK(row_map.numel() >= batch_size, "int8_attn_fa2: row_map too short");
         row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    const int32_t* pt_ptr = NULL;
+    if (page_table.defined() && !page_table.device().is_meta() && page_table.numel() > 0)
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
     }
     int8_attn_fa2_cuda
     (
@@ -449,6 +499,7 @@ void int8_attn_fa2
         (float*) pl.data_ptr(),
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
+        pt_ptr, pt_stride,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim, group_size, stream
     );
@@ -473,7 +524,10 @@ void int8_attn_hmma
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -490,13 +544,19 @@ void int8_attn_hmma
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    int depth = (int) k_i8.size(1);
+    int depth = max_seq_len > 0 ? max_seq_len : (int) k_i8.size(1);
     const int32_t* row_map_ptr = NULL;
     if (row_map.defined() && !row_map.device().is_meta() && row_map.numel() > 0)
     {
         TORCH_CHECK_DTYPE(row_map, kInt);
         TORCH_CHECK(row_map.numel() >= batch_size, "int8_attn_hmma: row_map too short");
         row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    const int32_t* pt_ptr = NULL;
+    if (page_table.defined() && !page_table.device().is_meta() && page_table.numel() > 0)
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
     }
     int8_attn_hmma_cuda
     (
@@ -510,6 +570,7 @@ void int8_attn_hmma
         (float*) pl.data_ptr(),
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
+        pt_ptr, pt_stride,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim, stream
     );
@@ -760,6 +821,98 @@ void kv_write
         kv_heads,
         head_dim,
         cache_len
+    );
+}
+
+// ------------------------------------------------------------- paged pool
+// Unified KV pool write: arenas [num_pages, page_size, kvh, hd]; logical->physical
+// via the slot's device page table (stable address, content refreshed per step).
+void kv_write_paged
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor cache_k,
+    torch::Tensor cache_v,
+    torch::Tensor pos,
+    torch::Tensor page_table,
+    int pt_stride,
+    int page_size,
+    int batch_size,
+    int q_len,
+    int kv_heads,
+    int head_dim,
+    int max_seq_len
+)
+{
+    TORCH_CHECK_DTYPE(src_k, kHalf);
+    TORCH_CHECK_DTYPE(src_v, kHalf);
+    TORCH_CHECK_DTYPE(cache_k, kHalf);
+    TORCH_CHECK_DTYPE(cache_v, kHalf);
+    TORCH_CHECK_DTYPE(pos, kInt);
+    TORCH_CHECK_DTYPE(page_table, kInt);
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(cache_k));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    kv_write_paged_cuda
+    (
+        stream,
+        (const half*) src_k.data_ptr(),
+        (const half*) src_v.data_ptr(),
+        (half*) cache_k.data_ptr(),
+        (half*) cache_v.data_ptr(),
+        (const int32_t*) pos.data_ptr(),
+        (const int32_t*) page_table.data_ptr(),
+        pt_stride, page_size,
+        batch_size, q_len, kv_heads, head_dim, max_seq_len
+    );
+}
+
+void kv_quant_new_paged
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor k_i8,
+    torch::Tensor v_i8,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor pos,
+    torch::Tensor page_table,
+    int pt_stride,
+    int page_size,
+    int batch_size,
+    int q_len,
+    int kv_heads,
+    int head_dim,
+    int max_seq_len,
+    int group_size
+)
+{
+    TORCH_CHECK_DTYPE(src_k, kHalf);
+    TORCH_CHECK_DTYPE(src_v, kHalf);
+    TORCH_CHECK_DTYPE(k_i8, kChar);
+    TORCH_CHECK_DTYPE(v_i8, kChar);
+    TORCH_CHECK_DTYPE(k_scale, kHalf);
+    TORCH_CHECK_DTYPE(v_scale, kHalf);
+    TORCH_CHECK_DTYPE(pos, kInt);
+    TORCH_CHECK_DTYPE(page_table, kInt);
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(src_k));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    kv_quant_new_paged_cuda
+    (
+        stream,
+        (const half*) src_k.data_ptr(),
+        (const half*) src_v.data_ptr(),
+        (int8_t*) k_i8.data_ptr(),
+        (int8_t*) v_i8.data_ptr(),
+        (half*) k_scale.data_ptr(),
+        (half*) v_scale.data_ptr(),
+        (const int32_t*) pos.data_ptr(),
+        (const int32_t*) page_table.data_ptr(),
+        pt_stride, page_size,
+        batch_size, q_len, kv_heads, head_dim, max_seq_len, group_size
     );
 }
 
@@ -1090,7 +1243,10 @@ void kvq_quant_new
     int q_len,
     int kv_heads,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(src_k, kHalf);
@@ -1106,6 +1262,12 @@ void kvq_quant_new
         TORCH_CHECK_DTYPE(row_map, kInt);
         row_map_ptr = (const int32_t*) row_map.data_ptr();
     }
+    const int32_t* pt_ptr = NULL;
+    if (kvq_defined(page_table))
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
+    }
     kvq_quant_new_cuda
     (
         stream,
@@ -1114,7 +1276,9 @@ void kvq_quant_new
         kq.data_ptr(), vq.data_ptr(),
         kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
         (const int32_t*) pos.data_ptr(), row_map_ptr,
-        batch_size, q_len, kv_heads, head_dim, (int) kq.size(1),
+        pt_ptr, pt_stride,
+        batch_size, q_len, kv_heads, head_dim,
+        max_seq_len > 0 ? max_seq_len : (int) kq.size(1),
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
         kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim)
     );
@@ -1164,7 +1328,9 @@ void kvq_dequant
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    torch::Tensor page_table,
+    int pt_stride
 )
 {
     TORCH_CHECK_DTYPE(dst_k, kHalf);
@@ -1173,12 +1339,19 @@ void kvq_dequant
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(kq));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t* pt_ptr = NULL;
+    if (kvq_defined(page_table))
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
+    }
     kvq_dequant_cuda
     (
         stream,
         kq.data_ptr(), vq.data_ptr(),
         kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
         (half*) dst_k.data_ptr(), (half*) dst_v.data_ptr(),
+        pt_ptr, pt_stride,
         start, n, kv_heads, head_dim,
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
         kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim)
@@ -1204,7 +1377,10 @@ void kvq_attn
     double sm_scale,
     int head_dim,
     torch::Tensor row_map,
-    int window
+    int window,
+    torch::Tensor page_table,
+    int pt_stride,
+    int max_seq_len
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -1225,6 +1401,12 @@ void kvq_attn
         TORCH_CHECK(row_map.numel() >= batch_size, "kvq_attn: row_map too short");
         row_map_ptr = (const int32_t*) row_map.data_ptr();
     }
+    const int32_t* pt_ptr = NULL;
+    if (kvq_defined(page_table))
+    {
+        TORCH_CHECK_DTYPE(page_table, kInt);
+        pt_ptr = (const int32_t*) page_table.data_ptr();
+    }
     kvq_attn_cuda
     (
         (const half*) q.data_ptr(),
@@ -1232,7 +1414,9 @@ void kvq_attn
         kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
         (half*) o.data_ptr(), (float*) po.data_ptr(), (float*) pl.data_ptr(),
         (const int*) kv_len_dev.data_ptr(), row_map_ptr,
-        (int) kq.size(1), batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
+        pt_ptr, pt_stride,
+        max_seq_len > 0 ? max_seq_len : (int) kq.size(1),
+        batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim,
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
         kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim),

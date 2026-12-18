@@ -404,7 +404,7 @@ class TPContext:
 
     FI_DECODE_PAGE = 128
 
-    def _fi_batch_meta(self, entry, kv_lens, row_map, npages, page):
+    def _fi_batch_meta(self, entry, kv_lens, row_map, npages, page, page_tables = None):
         """Refresh a graph-mode wrapper's fixed metadata buffers for one batched step.
 
         Per-row page lists are contiguous runs ``row_map[b]*npages + [0, pages_valid_b)``
@@ -413,6 +413,12 @@ class TPContext:
         buffer (plan() copies them into the registered fixed buffer, whose address the
         captured graph holds). All writes run on the TP stream -- plan()'s host readback
         is ordered after them (BUG 114 contract).
+
+        PAGED POOL (EXL2_KV_POOL): ``page_tables`` supplies the physical page ids per
+        batch row directly (logical page j -> page_tables[b][j], arbitrary scatter).
+        npages is then the ARENA page count and the bound is the whole arena -- the
+        row-linear arithmetic is bypassed entirely. Same fixed buffers, same stream
+        contract: only the index CONTENT differs, which graph replays read fresh.
         """
         B = len(kv_lens)
         pages_valid = [(l + page - 1) // page for l in kv_lens]
@@ -420,16 +426,25 @@ class TPContext:
         # Indices address the FULL page view (row_map[b]*npages + page), so their valid
         # range is (max physical row + 1)*npages -- NOT the B*npages entry count. The
         # fi-guard bounds check uses this (subset batches using the last slot otherwise
-        # false-positive as corruption).
-        _rm = row_map if row_map is not None else list(range(B))
-        entry["pages_bound"] = (max(_rm) + 1) * npages
+        # false-positive as corruption). Paged: the arena is one flat page space.
+        if page_tables is not None:
+            entry["pages_bound"] = npages
+        else:
+            _rm = row_map if row_map is not None else list(range(B))
+            entry["pages_bound"] = (max(_rm) + 1) * npages
         idx_host = torch.empty(total, dtype = torch.int32)
         ip = [0]
         o = 0
         for b in range(B):
             pv = pages_valid[b]
-            base = row_map[b] * npages
-            idx_host[o:o + pv] = torch.arange(base, base + pv, dtype = torch.int32)
+            if page_tables is not None:
+                pt = page_tables[b]
+                if len(pt) < pv:
+                    raise RuntimeError(f"paged table row {b}: {len(pt)} pages < {pv} valid")
+                idx_host[o:o + pv] = torch.tensor(pt[:pv], dtype = torch.int32)
+            else:
+                base = row_map[b] * npages
+                idx_host[o:o + pv] = torch.arange(base, base + pv, dtype = torch.int32)
             o += pv
             ip.append(o)
         entry["stage"][:total].copy_(idx_host, non_blocking = True)
@@ -440,7 +455,7 @@ class TPContext:
         return total
 
     def fi_decode_plan(self, key, kv_lens, k_cache_dev: torch.Tensor,
-                       row_map = None) -> bool:
+                       row_map = None, page_tables = None, paged_npages = None) -> bool:
         """
         Plan the shared per-device FlashInfer paged decode wrapper for this step.
 
@@ -479,7 +494,9 @@ class TPContext:
         if nkv <= 0 or nq % nkv != 0 or (nq // nkv) not in (1, 2, 3, 4, 6, 8, 16):
             return False
         page = self.FI_DECODE_PAGE
-        depth = k_cache_dev.shape[1]
+        # Paged pool: k_cache_dev is the ARENA (num_pages, page, kvh, hd); logical
+        # capacity = paged_npages*page, indices come from the per-slot page tables.
+        depth = paged_npages * page if paged_npages is not None else k_cache_dev.shape[1]
         if depth % page != 0 or B < 1 or len(kv_lens) != B:
             return False
         if any(l < 1 or l > depth for l in kv_lens):
@@ -501,9 +518,14 @@ class TPContext:
         torch.cuda.set_stream(self.streams_dev[dev])
         try:
             self._fi_guard("decode-plan", max(kv_lens), 1)
+            if entry is not None and entry.get("paged", False) != (paged_npages is not None):
+                raise RuntimeError("FI wrapper entry mixed row-linear/paged modes "
+                                   "(graph contract: one mode per wrapper key)")
+            if entry is not None and paged_npages is not None and entry["npages"] != paged_npages:
+                raise RuntimeError("paged arena page count changed under a live wrapper")
             if entry is None:
                 workspace = attn_backend.FlashInferPaged._get_workspace(torch.device("cuda", dev))
-                npages = depth // page
+                npages = paged_npages if paged_npages is not None else depth // page
                 # BUG 103 (proper fix): use FlashInfer's native CUDA-graph mode. In non-graph
                 # mode plan() reallocates internal metadata/split-KV buffers as kv_len changes,
                 # staling the addresses a captured graph run() holds (variable-onset garbage at
@@ -531,10 +553,12 @@ class TPContext:
                     "last_page_len": last_page_len,
                     "stage": torch.empty(B * npages, dtype = torch.int32, device = dev),
                     "ptrs": (indptr.data_ptr(), last_page_len.data_ptr(), indices.data_ptr()),
+                    "paged": paged_npages is not None,
                 }
                 self.fi_decode[key] = entry
 
-            total = self._fi_batch_meta(entry, kv_lens, row_map, entry["npages"], page)
+            total = self._fi_batch_meta(entry, kv_lens, row_map, entry["npages"], page,
+                                        page_tables = page_tables)
             entry["wrapper"].plan(
                 indptr = entry["indptr"],
                 indices = entry["stage"][:total],
@@ -602,7 +626,7 @@ class TPContext:
         return out.view(B, 1, q.shape[2] * hd)
 
     def fi_prefill_plan(self, key, kv_lens, k_cache_dev: torch.Tensor,
-                        row_map = None) -> bool:
+                        row_map = None, page_tables = None, paged_npages = None) -> bool:
         """
         BUG 107: plan the shared per-device FlashInfer paged PREFILL wrapper for the
         graphed MTP verify window (q_len > 1). Host-side work, OUTSIDE the capture, before
@@ -621,7 +645,7 @@ class TPContext:
 
         dev, nq, nkv, hd, scale, window_left, q_len, B = key
         page = self.FI_DECODE_PAGE
-        depth = k_cache_dev.shape[1]
+        depth = paged_npages * page if paged_npages is not None else k_cache_dev.shape[1]
         if depth % page != 0 or q_len < 1 or B < 1 or len(kv_lens) != B:
             return False
         if any(l < 1 or l > depth for l in kv_lens):
@@ -641,9 +665,14 @@ class TPContext:
         torch.cuda.set_stream(self.streams_dev[dev])
         try:
             self._fi_guard("prefill-plan", max(kv_lens), q_len)
+            if entry is not None and entry.get("paged", False) != (paged_npages is not None):
+                raise RuntimeError("FI wrapper entry mixed row-linear/paged modes "
+                                   "(graph contract: one mode per wrapper key)")
+            if entry is not None and paged_npages is not None and entry["npages"] != paged_npages:
+                raise RuntimeError("paged arena page count changed under a live wrapper")
             if entry is None:
                 workspace = attn_backend.FlashInferPaged._get_workspace(torch.device("cuda", dev))
-                npages = depth // page
+                npages = paged_npages if paged_npages is not None else depth // page
                 # use_cuda_graph=True + backend="fa2": plan() refreshes the FA2 scheduling
                 # metadata in fixed buffers (the BUG 103 decode fix), so a captured run()
                 # replays correctly as kv_len grows. "auto" would resolve to cuDNN under
@@ -670,10 +699,12 @@ class TPContext:
                     "stage": torch.empty(B * npages, dtype = torch.int32, device = dev),
                     "ptrs": (qo_indptr.data_ptr(), indptr.data_ptr(),
                              last_page_len.data_ptr(), indices.data_ptr()),
+                    "paged": paged_npages is not None,
                 }
                 self.fi_prefill[key] = entry
 
-            total = self._fi_batch_meta(entry, kv_lens, row_map, entry["npages"], page)
+            total = self._fi_batch_meta(entry, kv_lens, row_map, entry["npages"], page,
+                                        page_tables = page_tables)
             entry["wrapper"].plan(
                 qo_indptr = entry["qo_indptr"],
                 paged_kv_indptr = entry["indptr"],
@@ -717,7 +748,8 @@ class TPContext:
         entry["wrapper"].run(q.view(B * q_len, q.shape[2], hd), (k_pages, v_pages), out=out)
         return out.view(B, q_len, q.shape[2] * hd)
 
-    def fi_decode_rows_plan(self, key, kv_lens, rows, k_cache_dev: torch.Tensor) -> bool:
+    def fi_decode_rows_plan(self, key, kv_lens, rows, k_cache_dev: torch.Tensor,
+                            page_tables = None, paged_npages = None) -> bool:
         """
         Batched per-row windowed DECODE for the graphed SWA verify window (q_len > 1,
         B > 1): one BatchDecode wrapper serving B*q_len "requests", request (b, i) being
@@ -737,7 +769,7 @@ class TPContext:
         if nkv <= 0 or nq % nkv != 0 or (nq // nkv) not in (1, 2, 3, 4, 6, 8, 16):
             return False
         page = self.FI_DECODE_PAGE
-        depth = k_cache_dev.shape[1]
+        depth = paged_npages * page if paged_npages is not None else k_cache_dev.shape[1]
         R = B * q_len
         if depth % page != 0 or q_len < 1 or B < 1 or len(kv_lens) != R or len(rows) != R:
             return False
@@ -751,9 +783,14 @@ class TPContext:
         torch.cuda.set_stream(self.streams_dev[dev])
         try:
             self._fi_guard("rows-plan", max(kv_lens), q_len)
+            if entry is not None and entry.get("paged", False) != (paged_npages is not None):
+                raise RuntimeError("FI wrapper entry mixed row-linear/paged modes "
+                                   "(graph contract: one mode per wrapper key)")
+            if entry is not None and paged_npages is not None and entry["npages"] != paged_npages:
+                raise RuntimeError("paged arena page count changed under a live wrapper")
             if entry is None:
                 workspace = attn_backend.FlashInferPaged._get_workspace(torch.device("cuda", dev))
-                npages = depth // page
+                npages = paged_npages if paged_npages is not None else depth // page
                 indices = torch.empty(R * npages, dtype = torch.int32, device = dev)
                 indptr = torch.zeros(R + 1, dtype = torch.int32, device = dev)
                 last_page_len = torch.zeros(R, dtype = torch.int32, device = dev)
@@ -772,10 +809,12 @@ class TPContext:
                     "last_page_len": last_page_len,
                     "stage": torch.empty(R * npages, dtype = torch.int32, device = dev),
                     "ptrs": (indptr.data_ptr(), last_page_len.data_ptr(), indices.data_ptr()),
+                    "paged": paged_npages is not None,
                 }
                 self.fi_decode_rows[key] = entry
 
-            total = self._fi_batch_meta(entry, kv_lens, rows, entry["npages"], page)
+            total = self._fi_batch_meta(entry, kv_lens, rows, entry["npages"], page,
+                                        page_tables = page_tables)
             entry["wrapper"].plan(
                 indptr = entry["indptr"],
                 indices = entry["stage"][:total],
@@ -1319,6 +1358,64 @@ class TPContext:
     def set_row_map(self, value):
         """Multi-batch: cache row per batch row, ordered before replay (see row_map)."""
         self._set_vec_all_devs(self.row_map_tp, value)
+
+    # ---------------------------------------------------------------- paged KV pool
+
+    def ensure_pt_buffers(self, name, rows, pages):
+        """Allocate the per-slot logical->physical page-table device buffers ONCE
+        (stable addresses: captured write/attention kernels read them at replay).
+        One buffer set per device, plus a host mirror for the FI plan builders.
+        Idempotent; shape must not change after first allocation (graph contract)."""
+        bufs = self.__dict__.setdefault("pt_tp", {})
+        if name in bufs:
+            if self.pt_shape[name] != (rows, pages):
+                raise RuntimeError(f"page-table buffer {name} shape change "
+                                   f"{self.pt_shape[name]} -> {(rows, pages)} (graph contract)")
+            return bufs[name]
+        per_dev = {
+            _dev: torch.zeros((rows, pages), dtype=torch.int32, device=_dev)
+            for _dev in self.all_devices()
+        }
+        bufs[name] = per_dev
+        self.__dict__.setdefault("pt_host", {})[name] = [[] for _ in range(rows)]
+        self.__dict__.setdefault("pt_shape", {})[name] = (rows, pages)
+        return per_dev
+
+    def set_page_tables(self, name, tables):
+        """Refresh the page tables: ``tables[b]`` = slot b's physical page ids in
+        logical order. Host mirror updated synchronously (FI plans read it);
+        device copies issued on each device's TP stream with dev0 ordered after
+        all of them (the set_pos / BUG 43 ordering contract)."""
+        per_dev = self.pt_tp[name]
+        rows, pages = self.pt_shape[name]
+        host = self.pt_host[name]
+        stage = getattr(self, "_pt_stage", None)
+        if stage is None or stage.shape != (rows, pages):
+            stage = self._pt_stage = torch.zeros((rows, pages), dtype=torch.int32)
+        stage.zero_()
+        for b, t in enumerate(tables):
+            n = min(len(t), pages)
+            if n:
+                stage[b, :n].copy_(torch.tensor(t[:n], dtype=torch.int32))
+            host[b] = list(t)
+        evs = []
+        for _dev, _t in per_dev.items():
+            with torch.cuda.device(_dev):
+                _s = self.streams_dev[_dev]
+                _prev = torch.cuda.current_stream(_dev)
+                torch.cuda.set_stream(_s)
+                try:
+                    _t.copy_(stage, non_blocking=True)
+                    _ev = torch.cuda.Event()
+                    _ev.record(_s)
+                    evs.append((_dev, _ev))
+                finally:
+                    torch.cuda.set_stream(_prev)
+        with torch.cuda.device(self.device):
+            _s0 = self.streams_dev[self.device]
+            for _dev, _ev in evs:
+                if _dev != self.device:
+                    _s0.wait_event(_ev)
 
     def fill_tp(self, tensors, value):
         """Fill one int tensor per device with ``value`` (int scalar or per-batch-row
