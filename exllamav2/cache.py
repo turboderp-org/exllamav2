@@ -3521,6 +3521,66 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
                 out.append(t)
         return out[0], out[1]
 
+    def snapshot_swa_ring_paged(self, slot: int):
+        """Pinned-host snapshot of ONE slot's bounded SWA ring (prompt-boundary
+        rewind). Pool mode stores SWA in a SHARED arena (num_pages_swa = ring_pages
+        × (batch + idle)); cloning the arena tensors whole (the row-mode path) pins
+        the entire multi-lineage arena per slot on every rank -> host OOM, and a
+        whole-arena copy-back would clobber other slots. Gather only this slot's
+        valid ring [window_beg, seq) through its page table into bounded host
+        buffers. Returns (backup, seq, wb, n); backup maps layer -> tuple of pinned
+        tensors aligned with kv_i8[layer] (stripes+scales or fp16)."""
+        seq = int(self.seq_lens[slot]); wb = int(self.window_begs[slot])
+        n = max(0, min(seq - wb, self.kv_state_size))
+        table = list(self.pt_swa[slot])
+        backup = {}
+        with torch.inference_mode():
+            for l in range(self.num_hidden_layers):
+                if not self.is_swa_layer[l]:
+                    continue
+                ts = [t for t in self.kv_i8.get(l, ()) if t is not None]
+                if not ts:
+                    ts = [self.key_states[l], self.value_states[l]]
+                snaps = []
+                for t in ts:
+                    g = torch.empty((1, n) + tuple(t.shape[2:]), dtype=t.dtype, device=t.device)
+                    if n:
+                        self._gather_range(t, table, 0, n, g)
+                    s = torch.empty(g.shape, dtype=g.dtype, pin_memory=True)
+                    s.copy_(g, non_blocking=True)
+                    snaps.append(s)
+                backup[l] = tuple(snaps)
+            torch.cuda.synchronize()
+        return backup, seq, wb, n
+
+    def restore_swa_ring_paged(self, slot: int, backup, seq: int, wb: int, n: int):
+        """Scatter a bounded slot ring snapshot back into this slot's pages and
+        rewind its frontier to (seq, wb). Rebinds/grows the lineage to seq so the
+        slot owns ring_pages covering the restored window, then writes the saved
+        ring at ring-relative [0, n) through the refreshed page table."""
+        lid = self._slot_lineage[slot]
+        if lid is None:
+            self.bind_lineage(slot, ("slot", slot), self._slot_ids[slot] or [], 0,
+                              self._slot_salt[slot], self._slot_lora[slot], window_beg=wb)
+        self.window_begs[slot] = wb
+        self.grow(slot, seq)
+        table = list(self.pt_swa[slot])
+        with torch.inference_mode():
+            for l, snaps in backup.items():
+                ts = [t for t in self.kv_i8.get(l, ()) if t is not None]
+                if not ts:
+                    ts = [self.key_states[l], self.value_states[l]]
+                for t, s in zip(ts, snaps):
+                    if n:
+                        g = s.to(t.device, non_blocking=True)
+                        self._scatter_range(t, table, 0, n, g)
+            torch.cuda.synchronize()
+        self.seq_lens[slot] = seq
+        if self.batch_size == 1:
+            self.current_seq_len = seq
+        if hasattr(self, "invalidate_swa_staging"):
+            self.invalidate_swa_staging()
+
     # ---------------------------------------------------------------- consumption surface
     # The TP / attention paths branch on cache.paged. These methods mirror the
     # row caches' surface (get_kv_state / get_kv_i8 / staging / row_view) so the

@@ -1494,6 +1494,14 @@ def _clone_swa_ring(cache):
     ring = getattr(cache, "kv_state_size", None)
     if ring is None:
         return {}
+    # Pool mode: kv_i8[l] is the SHARED multi-lineage arena, not a per-slot ring.
+    # Snapshot only this slot's bounded ring via its page table (else a per-slot
+    # pinned clone of the whole arena OOMs host RAM and copy-back clobbers peers).
+    if getattr(cache, "paged", False):
+        pc = getattr(cache, "_rc", cache)
+        row = getattr(cache, "_row", 0)
+        backup, _seq, _wb, _n = pc.snapshot_swa_ring_paged(row)
+        return backup
     with torch.inference_mode():
         out = {}
         _is_swa = getattr(cache, "is_swa_layer", None)
@@ -1525,6 +1533,12 @@ def _clone_swa_ring(cache):
 
 
 def _restore_swa_ring(cache, backup, seq, wb):
+    if getattr(cache, "paged", False):
+        pc = getattr(cache, "_rc", cache)
+        row = getattr(cache, "_row", 0)
+        n = max(0, min(seq - wb, getattr(pc, "kv_state_size", 0)))
+        pc.restore_swa_ring_paged(row, backup, seq, wb, n)
+        return
     _i8 = getattr(cache, "kv_i8", {})
     with torch.inference_mode():
         for l, snaps in backup.items():
