@@ -996,12 +996,23 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, pos_t, True)
+        if layer.is_full:
+            li, lens, wl, tk = self.t_last_full, self._b_full_lens, -1, self.num_global_kv_heads
+        else:
+            li, lens, wl, tk = self.t_last_swa, self._b_swa_lens, self.sliding_window - 1, self.num_kv_heads
+        # Honor EXL2_MTP_DIST_XATTN exactly like the scalar _cross_attn and the batch
+        # GRAPH path: DEFAULT ON routes through the distributed collective (each rank
+        # attends its LOCAL KV shard, NCCL combines) -- no peer KV over P2P. The eager
+        # batch path previously hardcoded the IPC peer-read path, which crashes on the
+        # unified paged pool (peer arena + small page-table buffers read over P2P); the
+        # DIST path is the verified pool-mode route (B=1 scalar parity bit-exact).
+        if (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
+                and hasattr(self.target, "draft_cross_attn_dist")):
+            out = self.target.draft_cross_attn_dist(q.view(B, nq, hd), li, list(lens[:B]), wl, nq, tk,
+                                                    self._b_rows[:B])
+            return self._lin(out.view(B, 1, nq * hd), layer.o_proj)
         # No-shadow graph-safe cross-attention (MP): IPC-mapped peer KV attended in place.
         if hasattr(self.target, "draft_cross_attn_ipc"):
-            if layer.is_full:
-                li, lens, wl, tk = self.t_last_full, self._b_full_lens, -1, self.num_global_kv_heads
-            else:
-                li, lens, wl, tk = self.t_last_swa, self._b_swa_lens, self.sliding_window - 1, self.num_kv_heads
             out = self.target.draft_cross_attn_ipc(q.view(B, nq, hd), li, list(lens[:B]), wl, nq, tk,
                                                    self._b_rowmap[:B])
             return self._lin(out.view(B, 1, nq * hd), layer.o_proj)
