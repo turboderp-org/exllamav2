@@ -1368,6 +1368,16 @@ class ExLlamaV2:
         if getattr(cache, "paged", False):
             self._pool_prepare(cache, [past_len], [getattr(cache, "window_beg", 0)],
                                [0], q_len)
+            # grow() advances the slot frontier to past_len+q_len to SIZE the page
+            # allocation, but the scalar chunk loop treats current_seq_len as the
+            # BEFORE-write past: forward_chunk reads it as past_len, the eager paged
+            # attention writes at `past` and gathers `past+q_len`, and forward_chunk
+            # advances current_seq_len += chunk_len itself. Leaving it at the grown
+            # frontier makes the attention write at past+q_len and gather past+2*q_len
+            # -> SWA host page-table overrun (table[lp] IndexError). Restore the cursor;
+            # the pages stay grown to the full frontier. (Batched graph paths keep
+            # grow's advancement -- they don't run this chunk loop.)
+            cache.current_seq_len = past_len
 
         # Split sequence
 
