@@ -1460,12 +1460,14 @@ class ExLlamaV2:
                     if getattr(cache, "paged", False):
                         # Whole-slot page-table rotation (all SWA layers share one
                         # logical page space); re-sync the device table for the kernels.
+                        # A row view acts on its own slot (_row), not slot 0.
+                        _srow = getattr(cache, "_row", 0)
                         if _shift < _ring:
-                            cache.swa_shift(0, _shift)
+                            cache.swa_shift(_srow, _shift)
                         else:
-                            cache.window_begs[0] += _shift
-                        cache.window_beg = cache.window_begs[0]
-                        self.tp_context.set_page_tables("swa", [cache.pt_swa[0]])
+                            cache.window_begs[_srow] += _shift
+                        cache.window_beg = cache.window_begs[_srow]
+                        self.tp_context.set_page_tables("swa", [cache.pt_swa[_srow]])
                     else:
                         if _shift < _ring:
                             for _li in range(len(_swa)):
@@ -1668,6 +1670,12 @@ class ExLlamaV2:
         if not getattr(cache, "paged", False):
             return
         ctx = self.tp_context
+        # A row view wraps the full paged cache and represents ONE slot (_row); its
+        # batch_size is 1, but the page-table buffers must be sized to the FULL paged
+        # batch (stable graph contract) and the active slot is _row, not batch row 0.
+        _pc = getattr(cache, "_rc", cache)
+        if hasattr(cache, "_row"):
+            row_map = [cache._row]
         for b, r in enumerate(row_map):
             need = int(seq_lens[b]) + q_len
             if cache._slot_lineage[r] is None:
@@ -1678,8 +1686,8 @@ class ExLlamaV2:
                                    window_beg=int(window_begs[b]))
             if need > cache.seq_lens[r]:
                 cache.grow(r, need)
-        ctx.ensure_pt_buffers("full", cache.batch_size, cache.max_pages_seq)
-        ctx.ensure_pt_buffers("swa", cache.batch_size, cache.ring_pages)
+        ctx.ensure_pt_buffers("full", _pc.batch_size, _pc.max_pages_seq)
+        ctx.ensure_pt_buffers("swa", _pc.batch_size, _pc.ring_pages)
         # The paged write/attention kernels index the table by BATCH row (pt[b]),
         # so hand them the active slots' tables mapped through row_map (the FI plan
         # builders map identically). Content refreshed per replay at a stable address.
