@@ -3219,33 +3219,36 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         }
         self.registry = LineageRegistry(self.arenas)
 
-        # Per-layer arena tensors (stable addresses; never reallocated).
-        for i in range(self.num_hidden_layers):
-            kvh = self.layer_num_kv_heads[i]
-            if kvh <= 0:
-                self.kv_bits[i] = (16, 16)
-                continue
-            hd = self.layer_head_dims[i]
-            bits = self.kv_modes_swa if self.is_swa_layer[i] else self.kv_modes_full
-            if hd not in (64, 128, 256, 512):
-                bits = (16, 16)
-            self.kv_bits[i] = bits
-            npages = self.num_pages_swa if self.is_swa_layer[i] else self.num_pages_full
-            kb, vb = bits
-            kq = torch.zeros(kv_storage_shape(npages, page_size, kvh, hd, kb),
-                             dtype=kv_storage_dtype(kb), device=dev).contiguous()
-            vq = torch.zeros(kv_storage_shape(npages, page_size, kvh, hd, vb),
-                             dtype=kv_storage_dtype(vb), device=dev).contiguous()
-            kss = kv_scale_shape(npages, page_size, kvh, hd, kb)
-            vss = kv_scale_shape(npages, page_size, kvh, hd, vb)
-            ks = torch.zeros(kss, dtype=torch.half, device=dev).contiguous() if kss else None
-            vs = torch.zeros(vss, dtype=torch.half, device=dev).contiguous() if vss else None
-            self.kv_i8[i] = (kq, vq, ks, vs)
-            self._kv_persist[i] = (kb == 16, vb == 16)
-            if kb == 16:
-                self.key_states[i] = kq
-            if vb == 16:
-                self.value_states[i] = vq
+        # Per-layer arena tensors (stable addresses; never reallocated). Normal
+        # tensors (exit the loader's InferenceMode): grow/zero_dirty zero dirty
+        # pages in-place from the scheduler thread outside InferenceMode.
+        with torch.inference_mode(False):
+            for i in range(self.num_hidden_layers):
+                kvh = self.layer_num_kv_heads[i]
+                if kvh <= 0:
+                    self.kv_bits[i] = (16, 16)
+                    continue
+                hd = self.layer_head_dims[i]
+                bits = self.kv_modes_swa if self.is_swa_layer[i] else self.kv_modes_full
+                if hd not in (64, 128, 256, 512):
+                    bits = (16, 16)
+                self.kv_bits[i] = bits
+                npages = self.num_pages_swa if self.is_swa_layer[i] else self.num_pages_full
+                kb, vb = bits
+                kq = torch.zeros(kv_storage_shape(npages, page_size, kvh, hd, kb),
+                                 dtype=kv_storage_dtype(kb), device=dev).contiguous()
+                vq = torch.zeros(kv_storage_shape(npages, page_size, kvh, hd, vb),
+                                 dtype=kv_storage_dtype(vb), device=dev).contiguous()
+                kss = kv_scale_shape(npages, page_size, kvh, hd, kb)
+                vss = kv_scale_shape(npages, page_size, kvh, hd, vb)
+                ks = torch.zeros(kss, dtype=torch.half, device=dev).contiguous() if kss else None
+                vs = torch.zeros(vss, dtype=torch.half, device=dev).contiguous() if vss else None
+                self.kv_i8[i] = (kq, vq, ks, vs)
+                self._kv_persist[i] = (kb == 16, vb == 16)
+                if kb == 16:
+                    self.key_states[i] = kq
+                if vb == 16:
+                    self.value_states[i] = vq
 
         # Per-slot bookkeeping (same surface as _RankCacheView).
         self.seq_lens = [0] * batch_size
@@ -3262,8 +3265,12 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         self.pt_full = [[] for _ in range(batch_size)]
         self.pt_swa = [[] for _ in range(batch_size)]
         # Device page-table buffers (stable addresses; kernels read at replay).
-        self.pt_full_dev = torch.zeros((batch_size, self.max_pages_seq), dtype=torch.int32, device=dev)
-        self.pt_swa_dev = torch.zeros((batch_size, self.ring_pages), dtype=torch.int32, device=dev)
+        # Allocate as NORMAL tensors (exit the loader's InferenceMode): the scheduler
+        # thread refreshes them in-place (_sync_device_tables) outside InferenceMode
+        # on bind/grow/reset, which an inference tensor forbids.
+        with torch.inference_mode(False):
+            self.pt_full_dev = torch.zeros((batch_size, self.max_pages_seq), dtype=torch.int32, device=dev)
+            self.pt_swa_dev = torch.zeros((batch_size, self.ring_pages), dtype=torch.int32, device=dev)
 
         # Quantized-write scratch: one bounded row per (layer, side) reused by
         # kvq_quant_new (the verified row-linear quantizer), then scattered to

@@ -1407,10 +1407,13 @@ class TPContext:
                 raise RuntimeError(f"page-table buffer {name} shape change "
                                    f"{self.pt_shape[name]} -> {(rows, pages)} (graph contract)")
             return bufs[name]
-        per_dev = {
-            _dev: torch.zeros((rows, pages), dtype=torch.int32, device=_dev)
-            for _dev in self.all_devices()
-        }
+        # Normal tensors (exit InferenceMode): set_page_tables refreshes them
+        # in-place from the scheduler thread outside InferenceMode.
+        with torch.inference_mode(False):
+            per_dev = {
+                _dev: torch.zeros((rows, pages), dtype=torch.int32, device=_dev)
+                for _dev in self.all_devices()
+            }
         bufs[name] = per_dev
         self.__dict__.setdefault("pt_host", {})[name] = [[] for _ in range(rows)]
         self.__dict__.setdefault("pt_shape", {})[name] = (rows, pages)
@@ -1426,7 +1429,8 @@ class TPContext:
         host = self.pt_host[name]
         stage = getattr(self, "_pt_stage", None)
         if stage is None or stage.shape != (rows, pages):
-            stage = self._pt_stage = torch.zeros((rows, pages), dtype=torch.int32)
+            with torch.inference_mode(False):
+                stage = self._pt_stage = torch.zeros((rows, pages), dtype=torch.int32)
         stage.zero_()
         for b, t in enumerate(tables):
             n = min(len(t), pages)
