@@ -2720,7 +2720,7 @@ def tp_rank_cache(
     batch_size: int = 1,
     max_seq_len: int = -1,
     pool_tokens: int = -1,
-    idle_lineages: int = 8,
+    idle_lineages: int = 2,
 ):
     """
     Build the KV cache for a single rank, for a rank-local worker process.

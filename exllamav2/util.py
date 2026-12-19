@@ -338,6 +338,12 @@ def integer_split(x, split: list[int], minimum: int = 0) -> list[int]:
     """
 
     sum_split = sum(split)
+    if sum_split <= 0:
+        raise RuntimeError(
+            "integer_split: zero weight split — the KV/cache reservation consumed "
+            "all available VRAM on every device. Reduce cache_size / max_seq_len / "
+            "max_batch_size (or EXL2_KV_POOL_IDLE for the unified paged pool), or "
+            "raise gpu_split.")
     portions = [int(x * p / sum_split) for p in split]
     remaining = x - sum(portions)
     remainders = [(x * p / sum_split) - initial for p, initial in zip(split, portions)]

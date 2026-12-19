@@ -1044,6 +1044,33 @@ class TPContext:
             _overp = max(2 * _page, cfg.max_input_len)
         _ring = (((_sw + _overp) + _page - 1) // _page) * _page if _sw else 0
 
+        # Unified paged pool: reserve at the ACTUAL per-group arena precision
+        # (int8-full ~1 byte, fp16-SWA 2 bytes), mirroring ExLlamaV2Cache_Paged's
+        # mode resolution. The blanket bytes_per_element=2 over-reserves quantized
+        # full layers ~2x; combined with the idle SWA rings that zeroes the weight
+        # split and divides by zero in integer_split(). Idle default 2 keeps the
+        # SWA reserve VRAM-sane (raise EXL2_KV_POOL_IDLE for more retained lineages).
+        _pool = os.environ.get("EXL2_KV_POOL", "0") != "0"
+        _pool_bytes = 0
+        _idle = int(os.environ.get("EXL2_KV_POOL_IDLE", "2"))
+        if _pool:
+            _cm = sys.modules["exllamav2.cache"]
+            _legacy_i8 = os.environ.get("EXL2_KV_INT8", "0") != "0"
+            _pm_full, _pm_swa = _cm.kv_resolve_modes("EXL2_KV", "EXL2_KV_SWA", _legacy_i8)
+            _quant = (_pm_full != (16, 16)) or (_pm_swa != (16, 16))
+            if _quant and getattr(cfg, "attn_logit_softcapping", None):
+                _pm_full = _pm_swa = (16, 16)
+            if _quant:
+                _plg = bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False))
+                if not _plg and cfg.head_dim in (256, 512) and not cfg.use_qk_norm:
+                    _pm_full = _pm_swa = (16, 16)
+            _dsz = {16: 2, 8: 1, 6: 1, 4: 1}
+
+            def _side_bytes(bits, hd):
+                st = _cm.kv_storage_shape(1, 1, 1, hd, bits)[-1]
+                sc = _cm.kv_scale_shape(1, 1, 1, hd, bits)
+                return st * _dsz[bits] + (sc[-1] * 2 if sc else 0)
+
         kv_elements = 0
         for _li in range(cfg.num_hidden_layers):
             _hd, _, _kvh, _full = cfg.get_layer_attn_geometry(_li)
@@ -1057,11 +1084,14 @@ class TPContext:
                 else min(_ring * self.max_batch, expect_cache_tokens)
             # Unified paged pool: the SWA group also retains a ring per idle
             # lineage (cross-slot re-attach), on top of the active batch rows.
-            if os.environ.get("EXL2_KV_POOL", "0") != "0" and not _full and _ring:
-                _idle = int(os.environ.get("EXL2_KV_POOL_IDLE", "8"))
+            if _pool and not _full and _ring:
                 _tokens = min(_ring * (self.max_batch + _idle), expect_cache_tokens)
             kv_elements += _kvh * _hd * _tokens
-        cache_size = 2 * bytes_per_element * kv_elements
+            if _pool:
+                _mode = _pm_swa if (not _full and _ring) else _pm_full
+                _pool_bytes += (_side_bytes(_mode[0], _hd)
+                                + _side_bytes(_mode[1], _hd)) * _kvh * _tokens
+        cache_size = _pool_bytes if _pool else 2 * bytes_per_element * kv_elements
         gpu_split = [max(0, gs - int(cache_size * r / 1024**2)) for gs, r in zip(gpu_split, attn_ratio)]
 
         # Subtract size of attn layers
