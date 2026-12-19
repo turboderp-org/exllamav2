@@ -1684,8 +1684,14 @@ class ExLlamaV2:
                 cache.bind_lineage(r, ("slot", r), _ids, 0,
                                    cache._slot_salt[r], cache._slot_lora[r],
                                    window_beg=int(window_begs[b]))
-            if need > cache.seq_lens[r]:
-                cache.grow(r, need)
+            # Reconcile pages to the write frontier UNCONDITIONALLY (grow is
+            # idempotent per group: need<=have skips). Gating on need>seq_lens alone
+            # leaves the SWA table short when seq_lens is already at the frontier but
+            # the SWA allocation lagged -- e.g. a prior grow ran with a larger
+            # window_beg (fewer ring pages) and window_beg then reset: the eager SWA
+            # gather then indexes past the host table (table[lp] IndexError). max()
+            # keeps grow from rewinding seq_lens when it is ahead of this chunk's need.
+            cache.grow(r, max(need, int(cache.seq_lens[r])))
         ctx.ensure_pt_buffers("full", _pc.batch_size, _pc.max_pages_seq)
         ctx.ensure_pt_buffers("swa", _pc.batch_size, _pc.ring_pages)
         # The paged write/attention kernels index the table by BATCH row (pt[b]),
