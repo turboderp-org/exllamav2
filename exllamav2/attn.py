@@ -3358,7 +3358,13 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         else:
             seqs = [attn_params.past_len]
             wbs = [getattr(cache, "window_beg", 0)]
-            rmap = list(range(batch_size))
+            # rmap is the PHYSICAL slot per batch row: gather_kv / i8 staging index
+            # the host page tables and per-slot arrays by physical slot. A row view
+            # (solo scalar forward) represents slot cache._row, NOT batch row 0 --
+            # range(batch_size) would gather slot 0's table for a row-2 forward
+            # (table[lp] IndexError). The device pt buffer is batch-row-indexed
+            # separately (pt[b] below), filled by _pool_prepare through row_map.
+            rmap = [getattr(cache, "_row", b) for b in range(batch_size)]
 
         # --- write each row's chunk into the arena pages ---
         for b in range(batch_size):
@@ -3374,7 +3380,10 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             kk = k[b:b + 1, drop:, :, :].contiguous()
             vv = v[b:b + 1, drop:, :, :].contiguous()
             pos_t = torch.tensor([ca], dtype=torch.int32, device=dev)
-            pt_row = pt[r:r + 1]
+            # Device pt buffer is BATCH-row-indexed (_pool_prepare fills row b with
+            # active slot row_map[b]); the kernel reads page_table[0]. Use b, not the
+            # physical slot r (pt[r] is wrong for scattered batch rows / row views).
+            pt_row = pt[b:b + 1]
             if quant:
                 kq, vq, ks, vs = i8pair
                 kvq_quant_new(kk, vv, kq, vq, ks, vs, pos_t, 1, n, kvh, hd, None,
@@ -3418,7 +3427,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             n = q_len - drop
             cb = ca + n
             qb = q[b:b + 1, drop:, :, :]
-            pt_row = pt[r:r + 1]
+            pt_row = pt[b:b + 1]   # device batch-row index (see write loop)
             if not swa and quant and cache.i8_staging_active(r):
                 sk = cache._i8_stage_k[r][i]
                 sv = cache._i8_stage_v[r][i]
