@@ -592,11 +592,18 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
         if stage is None:
             return
         n = pos - cache.gdn_stage_start
-        assert 0 <= n <= cache.gdn_stage_len, "gdn rewind outside staged window"
+        K = self.conv_kernel
+        hist = stage["hist"]
+        _win = hist.shape[-1] - (K - 1)   # actual staged window (see rewind_state_row)
+        if n < 0 or n > _win:
+            if os.environ.get("EXL2_GDN_REWIND_DEBUG", "0") != "0":
+                print(f"[gdn-rewind] skip scalar n={n} win={_win} "
+                      f"stage_len={cache.gdn_stage_len} hist={tuple(hist.shape)} pos={pos}",
+                      flush=True)
+            return
         conv = cache.gdn_conv_states[self.layer_idx]
         ssm = cache.gdn_ssm_states[self.layer_idx]
-        K = self.conv_kernel
-        conv.copy_(stage["hist"][:, :, n:n + K - 1])
+        conv.copy_(hist[:, :, n:n + K - 1])
         ssm.copy_(stage["base_ssm"])
         if n > 0:
             co = stage["qkv"][:, :n]
@@ -639,12 +646,22 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
             return
         ss = stage_start[bi] if isinstance(stage_start, (list, tuple)) else stage_start
         n = pos - ss
-        if n < 0 or n > cache.gdn_stage_len:
+        K = self.conv_kernel
+        hist = stage["hist"]
+        # Bound by the ACTUAL staged window (hist holds K-1 pre-window conv inputs
+        # plus the staged token inputs). gdn_stage_len is refreshed from seq_len on
+        # graph replay and can drift from the buffer's real length; indexing past
+        # the buffer is the crash (conv width K-1 vs a short hist slice).
+        _win = hist.shape[-1] - (K - 1)
+        if n < 0 or n > _win:
+            if os.environ.get("EXL2_GDN_REWIND_DEBUG", "0") != "0":
+                print(f"[gdn-rewind] skip row slot={slot} n={n} win={_win} "
+                      f"stage_len={cache.gdn_stage_len} hist={tuple(hist.shape)} "
+                      f"pos={pos} ss={ss}", flush=True)
             return
         conv = cache.gdn_conv_states[self.layer_idx]
         ssm = cache.gdn_ssm_states[self.layer_idx]
-        K = self.conv_kernel
-        conv[slot:slot + 1].copy_(stage["hist"][bi:bi + 1, :, n:n + K - 1])
+        conv[slot:slot + 1].copy_(hist[bi:bi + 1, :, n:n + K - 1])
         ssm[slot:slot + 1].copy_(stage["base_ssm"][bi:bi + 1])
         if n > 0:
             co = stage["qkv"][bi:bi + 1, :n]
