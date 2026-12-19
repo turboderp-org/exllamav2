@@ -3478,7 +3478,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         if bufs is None:
             bufs = {}
             ctx._int8_dec_bufs = bufs
-        b = bufs.get((dev, batch_size, nq, splits))
+        # Key MUST include hd: Gemma-4's full (hd512) and SWA (hd256) layers have
+        # the same per-rank nq, and the fill-targeted splits formula can agree for
+        # both -- a hd-blind key hands the full layer a half-sized SWA buffer
+        # (OOB partial writes -> illegal memory access + invalid output view).
+        b = bufs.get((dev, batch_size, nq, hd, splits))
         if b is None:
             # The OUTPUT o must be PERSISTENT too (stable address): a fresh torch.empty
             # per call is freed after capture and its address recycled by later eager
@@ -3487,7 +3491,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             b = (torch.empty(batch_size, splits, nq, hd, device = dev, dtype = torch.float32),
                  torch.empty(batch_size, splits, nq, 2, device = dev, dtype = torch.float32),
                  torch.empty(batch_size, nq, hd, device = dev, dtype = torch.half))
-            bufs[(dev, batch_size, nq, splits)] = b
+            bufs[(dev, batch_size, nq, hd, splits)] = b
         po, pl, o = b
         kvq_attn(q.view(batch_size, nq, hd).contiguous(), ki, vi, ks, vs,
                  o, po, pl, kv_len_dev, batch_size, 1, nq, nkv, splits,
@@ -3530,7 +3534,13 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         if bufs is None:
             bufs = {}
             ctx._int8_ver_bufs = bufs
-        b = bufs.get((dev, batch_size, hr, splits))
+        # Key MUST include q_len/nq/hd, not just hr=nq*q_len: Gemma-4's full
+        # (nq8,hd512) and SWA (nq8,hd256) layers share hr at equal q_len, and the
+        # fill-targeted splits formula agrees for both whenever the SWA depth cap
+        # doesn't bind (pool mode passes the WHOLE SWA arena depth). A hd-blind
+        # key hands the full layer the SWA layer's half-sized po/pl/o -> OOB
+        # partial writes (illegal memory access) + invalid output view at capture.
+        b = bufs.get((dev, batch_size, q_len, nq, hd, splits))
         if b is None:
             # Persistent OUTPUT o (stable address) -- same BUG-121 contract as decode:
             # a fresh per-call o is freed after capture and its address recycled, so the
@@ -3538,7 +3548,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             b = (torch.empty(batch_size, splits, hr, hd, device = dev, dtype = torch.float32),
                  torch.empty(batch_size, splits, hr, 2, device = dev, dtype = torch.float32),
                  torch.empty(batch_size, q_len, nq, hd, device = dev, dtype = torch.half))
-            bufs[(dev, batch_size, hr, splits)] = b
+            bufs[(dev, batch_size, q_len, nq, hd, splits)] = b
         po, pl, o = b
         _rm = row_map if row_map is not None else none_tensor
         _qc = q.view(batch_size, q_len, nq, hd).contiguous()
