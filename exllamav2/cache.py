@@ -193,11 +193,19 @@ def kvq_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
     from exllamav2.ext import exllamav2_ext as ext_c
     _pt = page_table if page_table is not None else none_tensor
     if not kv_quant_pair(kq, vq, ks, vs, head_dim):
-        ext_c.kv_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
-                           kv_heads, head_dim,
-                           row_map if row_map is not None else none_tensor,
-                           kv_i8_group(ks, head_dim, kq),
-                           _pt, pt_stride, max_seq_len)
+        # Legacy symmetric-INT8 binding takes NO page-table args; the paged
+        # variant is the separate kv_quant_new_paged entry (P2). Row mode keeps
+        # the verified kv_quant_new byte-for-byte.
+        if page_table is None:
+            ext_c.kv_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
+                               kv_heads, head_dim,
+                               row_map if row_map is not None else none_tensor,
+                               kv_i8_group(ks, head_dim, kq))
+        else:
+            ext_c.kv_quant_new_paged(src_k, src_v, kq, vq, ks, vs, pos,
+                                     page_table, pt_stride, 128, batch_size, q_len,
+                                     kv_heads, head_dim, max_seq_len,
+                                     kv_i8_group(ks, head_dim, kq))
     else:
         ext_c.kvq_quant_new(src_k, src_v, kq, vq,
                             ks if ks is not None else none_tensor,
@@ -2710,7 +2718,9 @@ def tp_rank_cache(
     rank: int,
     base: type = None,
     batch_size: int = 1,
-    max_seq_len: int = -1
+    max_seq_len: int = -1,
+    pool_tokens: int = -1,
+    idle_lineages: int = 8,
 ):
     """
     Build the KV cache for a single rank, for a rank-local worker process.
@@ -2742,6 +2752,19 @@ def tp_rank_cache(
         "tp_rank_cache requires a model loaded with a TP context"
 
     cfg = model.config
+
+    # Unified paged pool (EXL2_KV_POOL, opt-in): one shared page arena per rank
+    # instead of per-slot full-depth rows. Hybrid GDN / Qwen4-Exp backbones keep
+    # the row path (their recurrent state is not pooled yet).
+    if os.environ.get("EXL2_KV_POOL", "0") != "0" \
+            and not getattr(cfg, "hybrid_linear_attn", False) \
+            and not getattr(cfg.arch.lm, "hc_residual", False):
+        _idle = int(os.environ.get("EXL2_KV_POOL_IDLE", str(idle_lineages)))
+        return ExLlamaV2Cache_Paged(
+            model, batch_size = batch_size, max_seq_len = max_seq_len,
+            pool_tokens = pool_tokens, idle_lineages = _idle,
+            fixed_device = rank, tp_context = model.tp_context, rank = rank)
+
     if base is None:
         if getattr(cfg.arch.lm, "hc_residual", False):
             base = ExLlamaV2Cache_Qwen4Exp
@@ -3059,10 +3082,14 @@ class ExLlamaV2Cache_TP(ExLlamaV2CacheBase):
 # mtp/paged_kv_test.py: scattered ids + growth + reshuffle across replays).
 # =====================================================================
 
-class ExLlamaV2Cache_Paged:
+class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
     """Unified paged KV cache. Interface mirrors the row caches' consumption
     surface (key_states/value_states/kv_i8/seq_lens/window_begs) so the TP and
-    attention paths can branch on `cache.paged` with minimal churn."""
+    attention paths can branch on `cache.paged` with minimal churn.
+
+    Subclasses ExLlamaV2CacheBase so model.forward takes the chunked streaming
+    path (the BUG 96 contract); the base's row-linear state tensors are NOT
+    allocated -- the per-layer arenas below are the storage."""
 
     paged = True
 
@@ -3075,10 +3102,16 @@ class ExLlamaV2Cache_Paged:
         idle_lineages: int = 8,
         page_size: int = 128,
         fixed_device: int | None = None,
+        tp_context = None,
+        rank: int | None = None,
     ):
         from exllamav2.kv_pool import PageArena, LineageRegistry, PoolError
 
         cfg = model.config
+        # Base-class bookkeeping only (no row-linear tensors): dtype/shape attrs
+        # that generic callers read. The arenas below are the real storage.
+        super().__init__(model, batch_size, max_seq_len, torch.half, 1, 1, False,
+                         None, fixed_device)
         self.model = model
         self.page_size = page_size
         self.batch_size = batch_size
@@ -3111,6 +3144,44 @@ class ExLlamaV2Cache_Paged:
             self.layer_head_dims.append(hd)
             self.layer_num_kv_heads.append(kvh)
             self.is_swa_layer.append(not is_full and self.sliding_window > 0)
+
+        # TP rank narrowing: each rank owns only its slice of the KV heads, under
+        # each layer's own geometry (mirrors tp_narrow_cache_to_rank). Applied
+        # BEFORE arena allocation so a worker allocates its share, not the whole
+        # model's KV. Replicated-attention layers keep the full head count.
+        if tp_context is not None and rank is not None:
+            _kv_repl_all = bool(getattr(cfg.arch.lm, "tp_kv_replicate", False))
+            for li in range(self.num_hidden_layers):
+                kvh = self.layer_num_kv_heads[li]
+                if kvh <= 0:
+                    continue
+                if _kv_repl_all or kvh < tp_context.num_devices:
+                    continue
+                geo = tp_context.geometry_keys[li]
+                sp = tp_context.geometry_splits[geo]["kv"][0]
+                la = lb = 0
+                for d, a, b in sp:
+                    if d == rank:
+                        la, lb = a, b
+                        break
+                self.layer_num_kv_heads[li] = max(0, lb - la)
+        # Rebuild the base-class per-layer shape lists to the narrowed geometry
+        # (callers that read them see this rank's slice, not the full model's).
+        self.layer_shapes_basic = []
+        self.layer_shapes_wk = []
+        self.layer_shapes_wv = []
+        self.layer_shapes_s = []
+        for li in range(self.num_hidden_layers):
+            kvh = self.layer_num_kv_heads[li]
+            hd = self.layer_head_dims[li]
+            self.layer_shapes_basic.append((batch_size, self.max_seq_len, kvh, hd))
+            self.layer_shapes_wk.append((batch_size, self.max_seq_len, kvh, hd))
+            self.layer_shapes_wv.append((batch_size, self.max_seq_len, kvh, hd))
+            self.layer_shapes_s.append((batch_size, self.max_seq_len, kvh, hd // 32))
+        self.shape_basic = self.layer_shapes_basic[0]
+        self.shape_wk = self.layer_shapes_wk[0]
+        self.shape_wv = self.layer_shapes_wv[0]
+        self.shape_s = self.layer_shapes_s[0]
 
         # Precision resolution: identical rules to ExLlamaV2Cache_SWA.
         _legacy_i8 = os.environ.get("EXL2_KV_INT8", "0") != "0"
@@ -3185,6 +3256,8 @@ class ExLlamaV2Cache_Paged:
         self._slot_lineage = [None] * batch_size   # lineage id bound per slot
         self._slot_salt = [""] * batch_size
         self._slot_lora = [0] * batch_size
+        self._slot_ids = [None] * batch_size       # pending lineage ids (scheduler-set)
+        self._row_views = {}
         # Host page tables: logical page -> physical page id, per slot/group.
         self.pt_full = [[] for _ in range(batch_size)]
         self.pt_swa = [[] for _ in range(batch_size)]
@@ -3216,6 +3289,17 @@ class ExLlamaV2Cache_Paged:
     def pages_for(self, n_tokens: int, group: str) -> int:
         depth = self.kv_state_size if group == "swa" else self.pool_tokens
         return min((n_tokens + self.page_size - 1) // self.page_size, depth // self.page_size)
+
+    def set_slot_identity(self, slot: int, salt: str, lora_id: int, ids=None):
+        """Scheduler-set pending tenant identity for a slot. Used by _pool_prepare
+        when it binds the slot's lineage, so pages carry the real (salt, lora) tag
+        and cross-tenant isolation holds. ids (prompt tokens) feed the registry for
+        prefix matching. Deterministic: the scheduler fans the same identity to
+        every rank."""
+        self._slot_salt[slot] = salt
+        self._slot_lora[slot] = lora_id
+        if ids is not None:
+            self._slot_ids[slot] = ids
 
     def bind_lineage(self, slot: int, lid, ids, pos, salt, lora_id,
                      window_beg: int = 0, prompt_boundary: int = 0, meta=None):
@@ -3430,6 +3514,206 @@ class ExLlamaV2Cache_Paged:
                 out.append(t)
         return out[0], out[1]
 
+    # ---------------------------------------------------------------- consumption surface
+    # The TP / attention paths branch on cache.paged. These methods mirror the
+    # row caches' surface (get_kv_state / get_kv_i8 / staging / row_view) so the
+    # forward paths can consume the pool with minimal churn.
+
+    def _pt_dev_row(self, slot: int, group: str):
+        """One slot's device page table as a (1, stride) view (kernel batch=1)."""
+        buf = self.pt_swa_dev if group == "swa" else self.pt_full_dev
+        return buf[slot:slot + 1]
+
+    def _arena_depth(self, group: str) -> int:
+        return (self.num_pages_swa if group == "swa" else self.num_pages_full) * self.page_size
+
+    def get_kv_i8(self, layer_idx: int):
+        """Rank-local quantized primary: one-element list (the arena tuple). The
+        graph/eager INT8 branches read [idx] with idx=0 on a rank-local cache."""
+        return [self.kv_i8.get(layer_idx)]
+
+    def get_kv_state(self, layer_idx, batch_size, offset, width, page_size=0,
+                     cache_seqlens=None, block_table=None):
+        """fp16 sides expose their arena (paged FI plans/wrappers read it via the
+        page tables); quantized sides expose None (the INT8 branch reads
+        get_kv_i8). During INT8-primary prefill the full layers expose their
+        contiguous fp16 staging so the eager FI prefill attention is unchanged."""
+        i = layer_idx
+        if i not in self.kv_i8:
+            return [None], [None]
+        # INT8-primary full layer with live staging: hand the staging buffer to
+        # the eager prefill attention (same contract as _RowCacheView).
+        if (not self.is_swa_layer[i] and self.int8_primary and self._i8_stage_rows):
+            sk = self._i8_stage_k.get(0, {})
+            if i in sk:
+                return [sk[i]], [self._i8_stage_v[0][i]]
+        kq, vq, ks, vs = self.kv_i8[i]
+        pk, pv = self._kv_persist[i]
+        return ([kq if pk else None], [vq if pv else None])
+
+    # -- INT8-primary fp16 prefill staging (paged dequant from the arena) --
+
+    def _staging_active(self) -> bool:
+        return bool(self.int8_primary or self.swa_quant)
+
+    def _stage_sides(self, i: int):
+        pk, pv = self._kv_persist.get(i, (True, True))
+        return (not pk, not pv)
+
+    def _stage_depth(self, i: int, depth: int) -> int:
+        return self.kv_state_size if self.is_swa_layer[i] else depth
+
+    def _stage_dequant(self, i: int, r: int, fill: int, seq: int, kdst, vdst):
+        """Restore staging [fill, seq) of layer i from the paged primary via the
+        page-aware dequant kernel (logical positions; SWA staging is already in
+        ring-relative coordinates)."""
+        if seq <= fill:
+            return
+        group = self.group_of(i)
+        kq, vq, ks, vs = self.kv_i8[i]
+        kvh = self.layer_num_kv_heads[i]
+        hd = self.layer_head_dims[i]
+        pt = self._pt_dev_row(r, group)
+        kvq_dequant(kq, vq, ks, vs, kdst, vdst, fill, seq - fill, kvh, hd,
+                    page_table=pt, pt_stride=pt.shape[1])
+
+    def _stage_layer_lazy(self, row, i):
+        _lazy_stage_layer(self, row, i, self._stage_dequant)
+
+    def begin_prefill_staging(self, needed: int, row: int | None = None,
+                              rows: list | None = None):
+        if not self._staging_active():
+            return
+        page = self.page_size
+        grid = max(page, 4096)
+        depth = ((max(needed, page) + grid - 1) // grid) * grid
+        depth = min(depth, self.max_seq_len)
+        if row is not None:
+            self._begin_prefill_staging_row(row, depth)
+            return
+        if rows is not None and self._lazy_staging:
+            for _r in rows:
+                self._begin_prefill_staging_row(_r, depth)
+            return
+        self._begin_prefill_staging_row(0, depth)
+
+    def _begin_prefill_staging_row(self, row: int, depth: int):
+        sk = self._i8_stage_k.setdefault(row, {})
+        sv = self._i8_stage_v.setdefault(row, {})
+        _grew = False
+        if self._lazy_staging:
+            self._i8_stage_depth[row] = depth
+            self._i8_stage_k[row] = {}
+            self._i8_stage_v[row] = {}
+            self._i8_stage_rows.add(row)
+            self._i8_stage_fill[row] = 0
+            if not any(self.is_swa_layer):
+                return
+        _rewound = self.seq_lens[row] < self._i8_stage_fill[row]
+        with torch.inference_mode():
+            for i in range(self.num_hidden_layers):
+                if i not in self.kv_i8:
+                    continue
+                if self._lazy_staging and not self.is_swa_layer[i]:
+                    continue
+                stage_k, stage_v = self._stage_sides(i)
+                if not (stage_k or stage_v):
+                    continue
+                idepth = self._stage_depth(i, depth)
+                kvh = self.layer_num_kv_heads[i]
+                hd = self.layer_head_dims[i]
+                shape = (1, idepth, kvh, hd)
+                _fresh = False
+                if stage_k:
+                    cur = sk.get(i)
+                    if cur is None or cur.shape[1] < idepth:
+                        _grew = True
+                        _fresh = True
+                        sk[i] = torch.zeros(shape, dtype=self.dtype, device=self.device).contiguous()
+                else:
+                    sk[i] = self.key_states[i]
+                if stage_v:
+                    cur = sv.get(i)
+                    if cur is None or cur.shape[1] < idepth:
+                        _grew = True
+                        _fresh = True
+                        sv[i] = torch.zeros(shape, dtype=self.dtype, device=self.device).contiguous()
+                else:
+                    sv[i] = self.value_states[i]
+                if self.is_swa_layer[i]:
+                    if _fresh or row not in self._swa_stage_done:
+                        self._stage_dequant(i, row, 0, idepth, sk[i][0], sv[i][0])
+                        self._swa_stage_done.add(row)
+                    self._i8_stage_rows.add(row)
+                    continue
+                if _fresh:
+                    self._i8_stage_fill[row] = 0
+                seq = min(self.seq_lens[row], idepth)
+                fill = 0 if _rewound else self._i8_stage_fill[row]
+                if seq > fill:
+                    self._stage_dequant(i, row, fill, seq, sk[i][0, fill:seq], sv[i][0, fill:seq])
+                self._i8_stage_fill[row] = max(fill, seq)
+                self._i8_stage_rows.add(row)
+        torch.cuda.synchronize(self.device)
+        if _grew:
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
+
+    def end_prefill_staging(self, row: int | None = None):
+        if not self._staging_active():
+            return
+        if row is not None:
+            self._i8_stage_rows.discard(row)
+            self._i8_stage_k.pop(row, None)
+            self._i8_stage_v.pop(row, None)
+            self._i8_stage_depth.pop(row, None)
+            self._swa_stage_done.discard(row)
+            if row < len(self._i8_stage_fill):
+                self._i8_stage_fill[row] = 0
+        else:
+            self._i8_stage_rows.clear()
+            self._i8_stage_k.clear()
+            self._i8_stage_v.clear()
+            self._swa_stage_done.clear()
+            self._i8_stage_fill = [0] * self.batch_size
+        with torch.cuda.device(self.device):
+            torch.cuda.empty_cache()
+
+    def i8_staging_active(self, row: int | None = None) -> bool:
+        if not self._staging_active():
+            return False
+        if row is not None:
+            return row in self._i8_stage_rows
+        return bool(self._i8_stage_rows)
+
+    def note_i8_fill(self, row: int, end: int):
+        if self._staging_active() and row < len(self._i8_stage_fill) \
+                and end > self._i8_stage_fill[row]:
+            self._i8_stage_fill[row] = end
+
+    def invalidate_swa_staging(self):
+        if not self.swa_quant:
+            return
+        self._swa_stage_done.clear()
+
+    def row_view(self, row: int):
+        v = self._row_views.get(row)
+        if v is None:
+            v = self._row_views[row] = _PagedRowView(self, row)
+        return v
+
+    def shift_ring(self, layer_idx: int, shift_tokens: int):
+        # Paged SWA rotation is whole-slot (all SWA layers share one logical page
+        # space) and is driven ONCE by the ring-prep call sites via swa_shift.
+        # The per-layer row-path calls are no-ops here.
+        pass
+
+    def shift_ring_row(self, layer_idx: int, row: int, shift_tokens: int):
+        pass
+
+    def truncate_row(self, row: int, pos: int):
+        self.truncate(row, pos)
+
     # ---------------------------------------------------------------- SWA ring
 
     def swa_shift(self, slot: int, shift: int):
@@ -3502,3 +3786,80 @@ class ExLlamaV2Cache_Paged:
         s["pool_tokens"] = self.pool_tokens
         s["max_seq_len"] = self.max_seq_len
         return s
+
+
+class _PagedRowView(ExLlamaV2CacheBase):
+    """One slot of a paged cache presented as a batch-1 cache (the eager scalar
+    prefill / batched eager fallback contract). Unlike _RowCacheView there is no
+    row-linear storage to narrow: the arenas are shared and every read goes
+    through the slot's page table, so the view only remaps bookkeeping and hands
+    the paged attention path the slot index."""
+
+    def __init__(self, paged_cache, row: int):
+        self._rc = paged_cache
+        self._row = row
+
+    def __getattr__(self, name):
+        return getattr(self._rc, name)
+
+    @property
+    def batch_size(self):
+        return 1
+
+    @property
+    def current_seq_len(self):
+        return self._rc.seq_lens[self._row]
+
+    @current_seq_len.setter
+    def current_seq_len(self, value):
+        self._rc.seq_lens[self._row] = int(value)
+
+    @property
+    def window_beg(self):
+        return self._rc.window_begs[self._row]
+
+    @window_beg.setter
+    def window_beg(self, value):
+        self._rc.window_begs[self._row] = int(value)
+
+    def get_kv_i8(self, layer_idx):
+        return [self._rc.kv_i8.get(layer_idx)]
+
+    def get_kv_state(self, layer_idx, batch_size, offset, width, page_size=0,
+                     cache_seqlens=None, block_table=None):
+        i = layer_idx
+        if i not in self._rc.kv_i8:
+            return [None], [None]
+        if (not self._rc.is_swa_layer[i] and self._rc.int8_primary
+                and self._row in self._rc._i8_stage_rows):
+            sk = self._rc._i8_stage_k.get(self._row, {})
+            if i in sk:
+                return [sk[i]], [self._rc._i8_stage_v[self._row][i]]
+            if (self._rc._lazy_staging and self._row in self._rc._i8_stage_depth
+                    and not self._rc.is_swa_layer[i]):
+                self._rc._stage_layer_lazy(self._row, i)
+                sk = self._rc._i8_stage_k.get(self._row, {})
+                if i in sk:
+                    return [sk[i]], [self._rc._i8_stage_v[self._row][i]]
+        kq, vq, ks, vs = self._rc.kv_i8[i]
+        pk, pv = self._rc._kv_persist[i]
+        return ([kq if pk else None], [vq if pv else None])
+
+    def begin_prefill_staging(self, needed, row=None):
+        self._rc.begin_prefill_staging(needed, row=self._row)
+
+    def end_prefill_staging(self, row=None):
+        self._rc.end_prefill_staging(row=self._row)
+
+    def i8_staging_active(self, row=None):
+        return self._rc.i8_staging_active(self._row)
+
+    def note_i8_fill(self, row, end):
+        self._rc.note_i8_fill(self._row, end)
+
+    def shift_ring(self, layer_idx, shift_tokens):
+        pass  # whole-slot rotation driven by the ring-prep call site
+
+    def reset(self):
+        self._rc.seq_lens[self._row] = 0
+        self._rc.window_begs[self._row] = 0

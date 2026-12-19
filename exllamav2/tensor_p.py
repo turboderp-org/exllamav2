@@ -1055,6 +1055,11 @@ class TPContext:
             # scales with max_batch too (full layers scale via expect_cache_tokens).
             _tokens = expect_cache_tokens if (_full or not _ring) \
                 else min(_ring * self.max_batch, expect_cache_tokens)
+            # Unified paged pool: the SWA group also retains a ring per idle
+            # lineage (cross-slot re-attach), on top of the active batch rows.
+            if os.environ.get("EXL2_KV_POOL", "0") != "0" and not _full and _ring:
+                _idle = int(os.environ.get("EXL2_KV_POOL_IDLE", "8"))
+                _tokens = min(_ring * (self.max_batch + _idle), expect_cache_tokens)
             kv_elements += _kvh * _hd * _tokens
         cache_size = 2 * bytes_per_element * kv_elements
         gpu_split = [max(0, gs - int(cache_size * r / 1024**2)) for gs, r in zip(gpu_split, attn_ratio)]

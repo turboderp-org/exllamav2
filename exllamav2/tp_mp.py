@@ -344,6 +344,17 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                         ent["vdtype"] = str(i8[1].dtype)
                         ent["sshape"] = tuple(i8[2].shape) if i8[2] is not None else None
                         ent["vsshape"] = tuple(i8[3].shape) if i8[3] is not None else None
+                    # Unified paged pool: the KV buffers above are ARENAS
+                    # (npages, page, kvh, hd); the slot page table maps logical->
+                    # physical. Export it so the master's IPC cross-attn reads the
+                    # pool in place (batch-row-indexed, refreshed per replay).
+                    if getattr(cache, "paged", False):
+                        _grp = "swa" if cache.is_swa_layer[li] else "full"
+                        _pt = cache.pt_swa_dev if _grp == "swa" else cache.pt_full_dev
+                        ent["paged"] = True
+                        ent["pt"] = ext_c.p2p_ipc_handle(_pt).hex()
+                        ent["ptshape"] = tuple(_pt.shape)
+                        ent["npages"] = cache.num_pages_swa if _grp == "swa" else cache.num_pages_full
                     out[li] = ent
                 conn.send(("ok", out))
             elif cmd == "rope-tables":
@@ -368,6 +379,13 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 _c.current_seq_len = _n
                 if _n == 0:
                     _c.window_beg = 0   # full reset (new sequence)
+                if getattr(_c, "paged", False):
+                    # Paged: rewind the slot's logical frontier (pages stay owned for
+                    # re-extension); a full reset unbinds the lineage and frees pages.
+                    if _n == 0:
+                        _c.reset()
+                    else:
+                        _c.truncate(0, _n)
                 conn.send(("ok", None))
             elif cmd == "reset-cache":
                 # MTP validation: zero current_seq_len + window_beg on this rank.
@@ -376,6 +394,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 _c = ctx["cache"]
                 if hasattr(_c, "gdn_staging"):
                     _c.reset()
+                if getattr(_c, "paged", False):
+                    _c.reset()   # unbind all lineages, free pages (cross-tenant zero on realloc)
                 _c.current_seq_len = 0
                 _c.window_beg = 0
                 conn.send(("ok", None))
@@ -495,6 +515,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # MUST start from zero state, not the previous lineage's frontier.
                 if getattr(_c, "gdn_conv_states", None):
                     _reset_gdn_row(_c, args[0])
+                if getattr(_c, "paged", False):
+                    _c.reset_slot(args[0])   # unbind lineage, free pages
                 conn.send(("ok", None))
             elif cmd == "truncate-row":
                 # Partial prefix reuse: rewind ONE slot to position p (>= its ring
@@ -503,6 +525,15 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 r, p = args
                 assert p >= ctx["cache"].window_begs[r]
                 ctx["cache"].seq_lens[r] = p
+                if getattr(ctx["cache"], "paged", False):
+                    ctx["cache"].truncate(r, p)
+                conn.send(("ok", None))
+            elif cmd == "pool-identity":
+                # Unified pool: scheduler sets the slot's tenant identity (salt/lora)
+                # + lineage ids before admission, so the bind tags pages correctly.
+                r, salt, lora_id, ids = args
+                if getattr(ctx["cache"], "paged", False):
+                    ctx["cache"].set_slot_identity(r, salt, lora_id, ids)
                 conn.send(("ok", None))
             elif cmd == "clone-row":
                 # Shared-prefix prompt cache: copy src row's committed K/V state at
@@ -1042,11 +1073,18 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
     out = torch.zeros(Bq, nq_global, hd, device=dev, dtype=torch.half)
     if kvh_local > 0:
         i8 = layer_idx in getattr(cache, "kv_i8", {})
-        if i8:
+        _paged = getattr(cache, "paged", False)
+        if _paged:
+            _grp = "swa" if cache.is_swa_layer[layer_idx] else "full"
+            _pt_buf = cache.pt_swa_dev if _grp == "swa" else cache.pt_full_dev
+            depth = cache._arena_depth(_grp)
+        elif i8:
             ki, vi, ks, vs = cache.kv_i8[layer_idx]
             depth = ki.shape[1]
         else:
             depth = cache.key_states[layer_idx].shape[1]
+        if i8:
+            ki, vi, ks, vs = cache.kv_i8[layer_idx]
         q_loc = q[:, a * g:b * g, :].contiguous()
         nq_loc = q_loc.shape[1]
         splits = max(8, min(256, depth // 512))
@@ -1059,15 +1097,29 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
                     kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
                     po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                     pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
-                    _kv_attn_slice(q_loc[bb2:bb2 + 1], ki[r:r + 1], vi[r:r + 1],
-                                   ks[r:r + 1] if ks is not None else None,
-                                   vs[r:r + 1] if vs is not None else None,
-                                   o, po, pl, kvl, 1, nq_loc, kvh_local, splits, hd,
-                                   window=max(0, window_left))
+                    if _paged:
+                        _kv_attn_slice(q_loc[bb2:bb2 + 1], ki, vi, ks, vs,
+                                       o, po, pl, kvl, 1, nq_loc, kvh_local, splits, hd,
+                                       window=max(0, window_left),
+                                       page_table=_pt_buf[r:r + 1],
+                                       pt_stride=_pt_buf.shape[1], max_seq_len=depth)
+                    else:
+                        _kv_attn_slice(q_loc[bb2:bb2 + 1], ki[r:r + 1], vi[r:r + 1],
+                                       ks[r:r + 1] if ks is not None else None,
+                                       vs[r:r + 1] if vs is not None else None,
+                                       o, po, pl, kvl, 1, nq_loc, kvh_local, splits, hd,
+                                       window=max(0, window_left))
                     out[bb2, a * g:b * g] = o[0]
                 else:
-                    k = cache.key_states[layer_idx][r, :kl]
-                    v = cache.value_states[layer_idx][r, :kl]
+                    if _paged:
+                        _pg = cache.page_size
+                        _np = (kl + _pg - 1) // _pg
+                        _ids = _pt_buf[r, :_np].long()
+                        k = cache.key_states[layer_idx][_ids].reshape(-1, kvh_local, hd)[:kl]
+                        v = cache.value_states[layer_idx][_ids].reshape(-1, kvh_local, hd)[:kl]
+                    else:
+                        k = cache.key_states[layer_idx][r, :kl]
+                        v = cache.value_states[layer_idx][r, :kl]
                     if attn_backend.has_flashinfer:
                         import flashinfer
                         o = flashinfer.single_decode_with_kv_cache(
@@ -1145,15 +1197,28 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
             i8 = source_li in getattr(cache, "kv_i8", {})
             ent = {"a": a, "b": b, "g": g, "nq_loc": nq_loc, "i8": i8, "hd": hd,
                    "kvh_local": kvh_local, "window": window, "is_full": is_full}
+            _paged = getattr(cache, "paged", False)
+            ent["paged"] = _paged
+            if _paged:
+                _grp = "swa" if cache.is_swa_layer[source_li] else "full"
+                ent["pt"] = cache.pt_swa_dev if _grp == "swa" else cache.pt_full_dev
+                ent["arena_depth"] = cache._arena_depth(_grp)
             if kvh_local > 0 and i8:
                 ki, vi, ks, vs = cache.kv_i8[source_li]
-                ent["depth"] = ki.shape[1]
-                ent["splits"] = max(8, min(256, ki.shape[1] // 512))
+                _depth = ent["arena_depth"] if _paged else ki.shape[1]
+                ent["depth"] = _depth
+                ent["splits"] = max(8, min(256, _depth // 512))
                 ent["kv"] = (ki, vi, ks, vs)
             elif kvh_local > 0:
                 k = cache.key_states[source_li]; v = cache.value_states[source_li]
-                rows, ring, _, _ = k.shape
-                npages_row = ring // page
+                if _paged:
+                    npages_row = cache.num_pages_swa
+                    kpages, vpages = k, v
+                else:
+                    rows, ring, _, _ = k.shape
+                    npages_row = ring // page
+                    kpages = k.view(-1, page, kvh_local, hd)
+                    vpages = v.view(-1, page, kvh_local, hd)
                 indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
                 indices = torch.empty(B * npages_row, dtype=torch.int32, device=dev)
                 lpl = torch.zeros(B, dtype=torch.int32, device=dev)
@@ -1162,9 +1227,8 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
                     paged_kv_indptr_buffer=indptr, paged_kv_indices_buffer=indices,
                     paged_kv_last_page_len_buffer=lpl)
                 ent.update({"wrap": wrap, "indptr": indptr, "indices": indices, "lpl": lpl,
-                            "page_ids": torch.arange(rows * npages_row, dtype=torch.int32, device=dev),
-                            "kpages": k.view(-1, page, kvh_local, hd),
-                            "vpages": v.view(-1, page, kvh_local, hd),
+                            "page_ids": torch.arange(npages_row, dtype=torch.int32, device=dev),
+                            "kpages": kpages, "vpages": vpages,
                             "npages_row": npages_row})
             attn_setup.append(ent)
 
@@ -1188,9 +1252,20 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
                             # buffer and clamps to the sliding window; a full layer
                             # reads the absolute frontier.
                             _kvl = kvl_full if e["is_full"] else kvl_swa
-                            _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, _kvl,
-                                           B, nq_loc, e["kvh_local"], splits, hd, rmap,
-                                           window=0 if e["is_full"] else max(0, e["window"]))
+                            if e.get("paged"):
+                                if "ptb" not in e:
+                                    e["ptb"] = torch.empty(B, e["pt"].shape[1],
+                                                           dtype=torch.int32, device=dev)
+                                torch.index_select(e["pt"], 0, rmap, out=e["ptb"])
+                                _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, _kvl,
+                                               B, nq_loc, e["kvh_local"], splits, hd, None,
+                                               window=0 if e["is_full"] else max(0, e["window"]),
+                                               page_table=e["ptb"], pt_stride=e["ptb"].shape[1],
+                                               max_seq_len=e["arena_depth"])
+                            else:
+                                _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, _kvl,
+                                               B, nq_loc, e["kvh_local"], splits, hd, rmap,
+                                               window=0 if e["is_full"] else max(0, e["window"]))
                             pb[:, a * g:b * g] = o
                         else:
                             out = e["wrap"].run(q_loc.view(B, nq_loc, hd), (e["kpages"], e["vpages"]))
@@ -1211,12 +1286,16 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
     for e in st["attn_setup"]:
         if e["kvh_local"] > 0 and not e["i8"]:
             npr = e["npages_row"]
+            _paged = e.get("paged", False)
             indptr = [0]; indices = []; lpl = []
             for b2 in range(B):
                 l = max(1, int(swa_lens[b2]))
                 pv = (l + page - 1) // page
-                base = int(row_map[b2]) * npr
-                indices.extend(range(base, base + pv))
+                if _paged:
+                    indices.extend(e["pt"][int(row_map[b2]), :pv].tolist())
+                else:
+                    base = int(row_map[b2]) * npr
+                    indices.extend(range(base, base + pv))
                 indptr.append(indptr[-1] + pv)
                 lpl.append(l - (pv - 1) * page)
             e["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32))
@@ -1803,20 +1882,24 @@ def _dequant_full_slice(ctx, layer, row, a, b):
 
 
 def _kv_attn_slice(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq, nkv, splits, hd,
-                   row_map=None, window=0):
+                   row_map=None, window=0, page_table=None, pt_stride=0, max_seq_len=0):
     """Attention over one quantized KV slice (drafter cross-attention, local or
     IPC-mapped). The legacy symmetric-int8 case keeps the verified int8_decode
     kernel; any other per-side precision (q6/int4/mixed) or a sliding window takes
-    the generic quantized kernel. Same persistent-buffer contract as int8_decode."""
+    the generic quantized kernel. Same persistent-buffer contract as int8_decode.
+    page_table: unified-pool batch-row-indexed mapping (arena storage)."""
     from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
     from exllamav2.cache import kv_pair_bits, kvq_attn, kv_i8_group
     _rm = row_map if row_map is not None else none_tensor
+    _pt = page_table if page_table is not None else none_tensor
     if not window and kv_pair_bits((kq, vq, ks, vs), hd) == (8, 8):
         ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq, nkv,
-                          splits, 1.0, hd, _rm, kv_i8_group(ks, hd, kq))
+                          splits, 1.0, hd, _rm, kv_i8_group(ks, hd, kq),
+                          _pt, pt_stride, max_seq_len)
     else:
         kvq_attn(q, kq, vq, ks, vs, o, po, pl, kvl, B, 1, nq, nkv,
-                 splits, 1.0, hd, _rm, window=window)
+                 splits, 1.0, hd, _rm, window=window,
+                 page_table=page_table, pt_stride=pt_stride, max_seq_len=max_seq_len)
 
 
 def _worker_kv_pack(ctx, lf, fl0, fl1, ls, sl0, sl1, mode = "fp16"):
@@ -2849,8 +2932,8 @@ class TPProcessGroup:
         mc = self.cache
         i8p = getattr(mc, "int8_primary", False)
 
-        _dt = {"torch.half": torch.half, "torch.int8": torch.int8,
-               "torch.uint8": torch.uint8}
+        _dt = {"torch.half": torch.half, "torch.float16": torch.half,
+               "torch.int8": torch.int8, "torch.uint8": torch.uint8}
 
         def wrap(ent, exemplar):
             sh = ent["shape"]
@@ -2878,9 +2961,16 @@ class TPProcessGroup:
                 else:
                     _s, ex = sh, half_ex
                 d[key] = ext_c.p2p_wrap_ptr(ptr, _s, ex)
+            if ent.get("paged"):
+                _pth = ent.get("pt")
+                if _pth:
+                    _ptr = ext_c.p2p_ipc_open(bytes.fromhex(_pth))
+                    _ex = torch.empty(0, dtype=torch.int32, device=dev)
+                    d["pt"] = ext_c.p2p_wrap_ptr(_ptr, ent["ptshape"], _ex)
             return d
 
         self._xattn_peer_kv = {}
+        self._xattn_meta = {}
         for li in layers:
             lk = mc.key_states[li]; lv = mc.value_states[li]
             li8 = mc.kv_i8.get(li)
@@ -2890,6 +2980,17 @@ class TPProcessGroup:
                 local["k"], local["v"] = lk, lv
             if li8 is not None:
                 local["k8"], local["v8"], local["ks"], local["vs"] = li8
+            _paged = getattr(mc, "paged", False)
+            if _paged:
+                _grp = "swa" if mc.is_swa_layer[li] else "full"
+                local["pt"] = mc.pt_swa_dev if _grp == "swa" else mc.pt_full_dev
+                self._xattn_meta[li] = {
+                    "paged": True,
+                    "npages": mc.num_pages_swa if _grp == "swa" else mc.num_pages_full,
+                    "page": mc.page_size,
+                }
+            else:
+                self._xattn_meta[li] = {"paged": False}
             ranks = [local]
             # Open the peer IPC handles with the MASTER device current so the mapping
             # is valid for master-side P2P access (cudaIpcMemLazyEnablePeerAccess).
@@ -2899,21 +3000,26 @@ class TPProcessGroup:
             self._xattn_peer_kv[li] = ranks
 
     @staticmethod
-    def _ipc_kv_attn(q, kv, o, po, pl, kvl, B, nq_r, kvh_r, splits, hd, rm, window=0):
+    def _ipc_kv_attn(q, kv, o, po, pl, kvl, B, nq_r, kvh_r, splits, hd, rm, window=0,
+                     page_table=None, pt_stride=0, max_seq_len=0):
         """Attention over one rank's IPC-mapped quantized KV slice. The legacy
         symmetric-int8 case keeps the verified int8_decode kernel; any other
-        per-side precision (q6/int4/mixed) takes the generic quantized kernel."""
+        per-side precision (q6/int4/mixed) takes the generic quantized kernel.
+        page_table: unified-pool batch-row-indexed mapping (arena storage)."""
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
         from exllamav2.cache import kv_pair_bits, kvq_attn, kv_i8_group
         kq, vq = kv["k8"], kv["v8"]
         ks, vs = kv.get("ks"), kv.get("vs")
         _rm = rm if rm is not None else none_tensor
+        _pt = page_table if page_table is not None else none_tensor
         if not window and kv_pair_bits((kq, vq, ks, vs), hd) == (8, 8):
             ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq_r, kvh_r,
-                              splits, 1.0, hd, _rm, kv_i8_group(ks, hd, kq))
+                              splits, 1.0, hd, _rm, kv_i8_group(ks, hd, kq),
+                              _pt, pt_stride, max_seq_len)
         else:
             kvq_attn(q, kq, vq, ks, vs, o, po, pl, kvl, B, 1, nq_r, kvh_r,
-                     splits, 1.0, hd, _rm, window=window)
+                     splits, 1.0, hd, _rm, window=window,
+                     page_table=page_table, pt_stride=pt_stride, max_seq_len=max_seq_len)
 
     def draft_cross_attn_ipc(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
         """Graph-safe no-shadow cross-attn: master attends each rank's IPC-mapped KV slice
@@ -2922,11 +3028,14 @@ class TPProcessGroup:
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
         from exllamav2.cache import kv_i8_group
         ranks = self._xattn_peer_kv[layer_idx]
+        meta = self._xattn_meta.get(layer_idx, {"paged": False})
+        _paged = meta.get("paged", False)
         world = len(ranks)
         dev = q.device
         B, _, hd = q.shape
         g = nq_global // total_kvh
-        depth = ranks[0]["k8"].shape[1] if "k8" in ranks[0] else ranks[0]["k"].shape[1]
+        depth = meta["npages"] * meta["page"] if _paged else \
+            (ranks[0]["k8"].shape[1] if "k8" in ranks[0] else ranks[0]["k"].shape[1])
         splits = max(8, min(256, depth // 512))
         outs = []
         # TP shards kv heads with largest-remainder integer_split, so ranks hold DIFFERENT
@@ -2952,16 +3061,31 @@ class TPProcessGroup:
                     kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
                     po = torch.empty(1, splits, nq_r, hd, device=dev, dtype=torch.float32)
                     pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
-                    self._ipc_kv_attn(q_loc[b:b + 1],
-                                      {"k8": kv["k8"][rr:rr + 1], "v8": kv["v8"][rr:rr + 1],
-                                       "ks": kv["ks"][rr:rr + 1] if kv.get("ks") is not None else None,
-                                       "vs": kv["vs"][rr:rr + 1] if kv.get("vs") is not None else None},
-                                      o, po, pl, kvl, 1, nq_r, kvh_r, splits, hd, None,
-                                      window=max(0, window_left))
+                    if _paged:
+                        self._ipc_kv_attn(q_loc[b:b + 1], kv,
+                                          o, po, pl, kvl, 1, nq_r, kvh_r, splits, hd, None,
+                                          window=max(0, window_left),
+                                          page_table=kv["pt"][rr:rr + 1],
+                                          pt_stride=kv["pt"].shape[1], max_seq_len=depth)
+                    else:
+                        self._ipc_kv_attn(q_loc[b:b + 1],
+                                          {"k8": kv["k8"][rr:rr + 1], "v8": kv["v8"][rr:rr + 1],
+                                           "ks": kv["ks"][rr:rr + 1] if kv.get("ks") is not None else None,
+                                           "vs": kv["vs"][rr:rr + 1] if kv.get("vs") is not None else None},
+                                          o, po, pl, kvl, 1, nq_r, kvh_r, splits, hd, None,
+                                          window=max(0, window_left))
                     ro.append(o[0])
                 else:
                     import flashinfer
-                    kk = kv["k"][rr, :kl]; vv = kv["v"][rr, :kl]
+                    if _paged:
+                        # Gather the slot's logical fp16 prefix out of the arena pages.
+                        _pg = meta["page"]
+                        _np = (kl + _pg - 1) // _pg
+                        _ids = kv["pt"][rr, :_np].long()
+                        kk = kv["k"][_ids].reshape(-1, kvh_r, hd)[:kl]
+                        vv = kv["v"][_ids].reshape(-1, kvh_r, hd)[:kl]
+                    else:
+                        kk = kv["k"][rr, :kl]; vv = kv["v"][rr, :kl]
                     o = flashinfer.single_decode_with_kv_cache(
                         q_loc[b], kk, vv, kv_layout="NHD", pos_encoding_mode="NONE",
                         window_left=window_left, sm_scale=1.0)
@@ -2976,10 +3100,12 @@ class TPProcessGroup:
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
         from exllamav2.cache import kv_i8_group
         ranks = self._xattn_peer_kv[layer_idx]
+        meta = self._xattn_meta.get(layer_idx, {"paged": False})
+        _paged = meta.get("paged", False)
         dev = q.device
         _, _, hd = q.shape
         g = nq_global // total_kvh
-        depth = ranks[0]["k8"].shape[1]
+        depth = meta["npages"] * meta["page"] if _paged else ranks[0]["k8"].shape[1]
         splits = max(8, min(256, depth // 512))
         outs = []
         q_off = 0   # per-rank kv-head widths differ (integer_split); cumulative q offset
@@ -2994,11 +3120,18 @@ class TPProcessGroup:
             o = torch.empty(1, nq_r, hd, device=dev, dtype=torch.half)
             po = torch.empty(1, splits, nq_r, hd, device=dev, dtype=torch.float32)
             pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
-            self._ipc_kv_attn(q_loc,
-                              {"k8": kv["k8"][row0:row0 + 1], "v8": kv["v8"][row0:row0 + 1],
-                               "ks": kv["ks"][row0:row0 + 1] if kv.get("ks") is not None else None,
-                               "vs": kv["vs"][row0:row0 + 1] if kv.get("vs") is not None else None},
-                              o, po, pl, kvl_dev, 1, nq_r, kvh_r, splits, hd, None)
+            if _paged:
+                # Arena storage + slot row0's page table (batch-row 0 of the (1,stride) view).
+                self._ipc_kv_attn(q_loc, kv, o, po, pl, kvl_dev, 1, nq_r, kvh_r,
+                                  splits, hd, None,
+                                  page_table=kv["pt"][row0:row0 + 1],
+                                  pt_stride=kv["pt"].shape[1], max_seq_len=depth)
+            else:
+                self._ipc_kv_attn(q_loc,
+                                  {"k8": kv["k8"][row0:row0 + 1], "v8": kv["v8"][row0:row0 + 1],
+                                   "ks": kv["ks"][row0:row0 + 1] if kv.get("ks") is not None else None,
+                                   "vs": kv["vs"][row0:row0 + 1] if kv.get("vs") is not None else None},
+                                  o, po, pl, kvl_dev, 1, nq_r, kvh_r, splits, hd, None)
             outs.append(o)
         return torch.cat(outs, dim=1)
 
@@ -3011,10 +3144,12 @@ class TPProcessGroup:
         from exllamav2.ext import exllamav2_ext as ext_c
         from exllamav2.cache import kv_i8_group
         ranks = self._xattn_peer_kv[layer_idx]
+        meta = self._xattn_meta.get(layer_idx, {"paged": False})
+        _paged = meta.get("paged", False)
         dev = q.device
         _, _, hd = q.shape
         g = nq_global // total_kvh
-        depth = ranks[0]["k8"].shape[1]
+        depth = meta["npages"] * meta["page"] if _paged else ranks[0]["k8"].shape[1]
         splits = max(8, min(256, depth // 512))
         outs = []
         q_off = 0   # per-rank kv-head widths differ (integer_split); cumulative q offset
@@ -3029,8 +3164,23 @@ class TPProcessGroup:
             o = torch.empty(B, nq_r, hd, device=dev, dtype=torch.half)
             po = torch.empty(B, splits, nq_r, hd, device=dev, dtype=torch.float32)
             pl = torch.empty(B, splits, nq_r, 2, device=dev, dtype=torch.float32)
-            self._ipc_kv_attn(q_loc, kv, o, po, pl, kvl_dev, B, nq_r, kvh_r,
-                              splits, hd, rowmap_dev)
+            if _paged:
+                # The paged kernels index pt by BATCH row; gather the active slots'
+                # tables through rowmap_dev into a stable buffer (capturable).
+                _key = (layer_idx, r, B)
+                _ptb = getattr(self, "_xattn_pt_buf", {}).get(_key)
+                if _ptb is None:
+                    if not hasattr(self, "_xattn_pt_buf"):
+                        self._xattn_pt_buf = {}
+                    _ptb = torch.empty(B, kv["pt"].shape[1], dtype=torch.int32, device=dev)
+                    self._xattn_pt_buf[_key] = _ptb
+                torch.index_select(kv["pt"], 0, rowmap_dev, out=_ptb)
+                self._ipc_kv_attn(q_loc, kv, o, po, pl, kvl_dev, B, nq_r, kvh_r,
+                                  splits, hd, None,
+                                  page_table=_ptb, pt_stride=_ptb.shape[1], max_seq_len=depth)
+            else:
+                self._ipc_kv_attn(q_loc, kv, o, po, pl, kvl_dev, B, nq_r, kvh_r,
+                                  splits, hd, rowmap_dev)
             outs.append(o)
         return torch.cat(outs, dim=1)
 
@@ -3043,10 +3193,36 @@ class TPProcessGroup:
     def build_xattn_swa_graph(self, layer_idx, nq_global, total_kvh, dev, workspace, B, page=128):
         import flashinfer
         ranks = self._xattn_peer_kv[layer_idx]
+        meta = self._xattn_meta.get(layer_idx, {"paged": False})
+        _paged = meta.get("paged", False)
         g = nq_global // total_kvh
         ents = []
         for r in range(len(ranks)):
             kv = ranks[r]
+            if _paged:
+                # Arena fp16 pages (npages, page, kvh_local, hd); the slot page table
+                # supplies the physical page ids at plan time.
+                kpages, vpages = kv["k"], kv["v"]
+                _npages_arena, _pg, kvh_local, hd = kpages.shape
+                if kvh_local == 0:
+                    continue
+                nq_loc = g * kvh_local
+                npages_row = meta["npages"]      # arena page count (per-slot upper bound)
+                indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
+                indices = torch.empty(B * npages_row, dtype=torch.int32, device=dev)
+                lpl = torch.zeros(B, dtype=torch.int32, device=dev)
+                wrap = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                    workspace, "NHD", use_cuda_graph=True, backend="fa2",
+                    paged_kv_indptr_buffer=indptr,
+                    paged_kv_indices_buffer=indices,
+                    paged_kv_last_page_len_buffer=lpl)
+                ents.append({
+                    "wrapper": wrap, "indptr": indptr, "indices": indices, "lpl": lpl,
+                    "kpages": kpages, "vpages": vpages, "pt": kv["pt"],
+                    "nq_loc": nq_loc, "kvh_local": kvh_local, "hd": hd,
+                    "npages_row": npages_row, "paged": True,
+                })
+                continue
             k, v = kv["k"], kv["v"]                 # (rows, ring, kvh_local, hd) fp16
             rows, ring, kvh_local, hd = k.shape
             if kvh_local == 0:
@@ -3078,14 +3254,19 @@ class TPProcessGroup:
         batch row; rows maps logical -> physical cache row (page base = row*npages_row)."""
         for e in ents:
             npr = e["npages_row"]
+            _paged = e.get("paged", False)
             indptr = [0]
             indices = []
             lpl = []
             for b, l in enumerate(swa_lens):
                 l = max(1, int(l))
                 pv = (l + page - 1) // page
-                base = int(rows[b]) * npr
-                indices.extend(range(base, base + pv))
+                if _paged:
+                    # Physical page ids from the slot's device page table (P2P-mapped).
+                    indices.extend(e["pt"][int(rows[b]), :pv].cpu().tolist())
+                else:
+                    base = int(rows[b]) * npr
+                    indices.extend(range(base, base + pv))
                 indptr.append(indptr[-1] + pv)
                 lpl.append(l - (pv - 1) * page)
             e["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32))
@@ -3165,15 +3346,36 @@ class TPProcessGroup:
             nq_loc = (b - a) * g
             q_loc = q_buf[:, a * g:b * g, :].contiguous()
             i8 = layer_idx in getattr(cache, "kv_i8", {})
+            _paged = getattr(cache, "paged", False)
             if i8:
                 ki, vi, ks, vs = cache.kv_i8[layer_idx]
-                splits = max(8, min(256, ki.shape[1] // 512))
+                if _paged:
+                    _grp = "swa" if cache.is_swa_layer[layer_idx] else "full"
+                    _pt_buf = cache.pt_swa_dev if _grp == "swa" else cache.pt_full_dev
+                    depth = cache._arena_depth(_grp)
+                else:
+                    depth = ki.shape[1]
+                splits = max(8, min(256, depth // 512))
                 o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
                 po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                 pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
-                _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
-                               B, nq_loc, kvh_local, splits, hd, rmap,
-                               window=max(0, window_left))
+                if _paged:
+                    _key = ("distg", layer_idx, B)
+                    if not hasattr(self, "_xattn_pt_buf"):
+                        self._xattn_pt_buf = {}
+                    _ptb = self._xattn_pt_buf.get(_key)
+                    if _ptb is None:
+                        _ptb = torch.empty(B, _pt_buf.shape[1], dtype=torch.int32, device=dev)
+                        self._xattn_pt_buf[_key] = _ptb
+                    torch.index_select(_pt_buf, 0, rmap, out=_ptb)
+                    _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
+                                   B, nq_loc, kvh_local, splits, hd, None,
+                                   window=max(0, window_left),
+                                   page_table=_ptb, pt_stride=_ptb.shape[1], max_seq_len=depth)
+                else:
+                    _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
+                                   B, nq_loc, kvh_local, splits, hd, rmap,
+                                   window=max(0, window_left))
                 p_buf[:, a * g:b * g] = o
             else:
                 # fp16 SWA: graph-mode FI paged wrapper over the LOCAL ring (master rank 0).
@@ -3189,7 +3391,7 @@ class TPProcessGroup:
         if not hasattr(self, "_dist_swa_wrap"):
             self._dist_swa_wrap = {}
         k = self.cache.key_states[layer_idx]; v = self.cache.value_states[layer_idx]
-        rows, ring, kvh_local, hd = k.shape
+        _paged = getattr(self.cache, "paged", False)
         geo = self.config.get_layer_attn_geometry(layer_idx)
         split = self.model.tp_context.geometry_splits[geo]["kv"][0]
         a = b = 0
@@ -3199,7 +3401,18 @@ class TPProcessGroup:
                 break
         g = nq_global // total_kvh
         nq_loc = (b - a) * g
-        npages_row = ring // page
+        if _paged:
+            # Arena fp16 pages (npages, page, kvh_local, hd); slot page table at plan.
+            _npages_arena, _pg, _kvh, hd = k.shape
+            npages_row = self.cache.num_pages_swa
+            kpages, vpages = k, v
+            _pt = self.cache.pt_swa_dev
+        else:
+            rows, ring, kvh_local, hd = k.shape
+            npages_row = ring // page
+            kpages = k.view(-1, page, b - a, hd)
+            vpages = v.view(-1, page, b - a, hd)
+            _pt = None
         indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
         indices = torch.empty(B * npages_row, dtype=torch.int32, device=dev)
         lpl = torch.zeros(B, dtype=torch.int32, device=dev)
@@ -3208,22 +3421,26 @@ class TPProcessGroup:
             paged_kv_indptr_buffer=indptr, paged_kv_indices_buffer=indices,
             paged_kv_last_page_len_buffer=lpl)
         ent = {"wrap": wrap, "indptr": indptr, "indices": indices, "lpl": lpl,
-               "page_ids": torch.arange(rows * npages_row, dtype=torch.int32, device=dev),
-               "kpages": k.view(-1, page, b - a, hd), "vpages": v.view(-1, page, b - a, hd),
+               "page_ids": torch.arange(npages_row, dtype=torch.int32, device=dev),
+               "kpages": kpages, "vpages": vpages,
                "npages_row": npages_row, "nq_loc": nq_loc, "kvh_local": b - a, "hd": hd,
-               "a": a, "b": b, "g": g}
+               "a": a, "b": b, "g": g, "paged": _paged, "pt": _pt}
         self._dist_swa_wrap[(layer_idx, B)] = ent
         return ent
 
     def plan_dist_swa_wrap(self, layer_idx, swa_lens, row_map, window_left, page=128):
         ent = self._dist_swa_wrap[(layer_idx, len(swa_lens))]
         npr = ent["npages_row"]
+        _paged = ent.get("paged", False)
         indptr = [0]; indices = []; lpl = []
         for b2 in range(len(swa_lens)):
             l = max(1, int(swa_lens[b2]))
             pv = (l + page - 1) // page
-            base = int(row_map[b2]) * npr
-            indices.extend(range(base, base + pv))
+            if _paged:
+                indices.extend(ent["pt"][int(row_map[b2]), :pv].tolist())
+            else:
+                base = int(row_map[b2]) * npr
+                indices.extend(range(base, base + pv))
             indptr.append(indptr[-1] + pv)
             lpl.append(l - (pv - 1) * page)
         ent["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32))
@@ -3336,6 +3553,8 @@ class TPProcessGroup:
             self.cache.reset()
         self.cache.current_seq_len = 0
         self.cache.window_beg = 0
+        if getattr(self.cache, "paged", False):
+            self.cache.reset()   # unbind all lineages, free pages on the master too
         if hasattr(self.cache, "end_prefill_staging"):
             self.cache.end_prefill_staging()
         # reset the MTP gather shadow so the next gather starts fresh -- keep the
@@ -4324,9 +4543,24 @@ class TPProcessGroup:
         self.cache.window_begs[row] = 0
         if getattr(self.cache, "gdn_conv_states", None):
             _reset_gdn_row(self.cache, row)
+        if getattr(self.cache, "paged", False):
+            self.cache.reset_slot(row)   # unbind lineage, free pages
         self._reset_mtp_kv_row(row)
         self.abort_flag.clear()
         self.set_row_lora(row, 0)  # new lineage starts at base identity (§13)
+
+    @_fanout_drain
+    def pool_set_identity(self, row, salt, lora_id, ids_cpu=None):
+        """Unified pool: set slot ``row``'s tenant identity (salt/lora) + lineage ids
+        on EVERY rank before admission, so the paged bind tags pages with the real
+        identity (cross-tenant isolation). ids_cpu is a 1-D CPU tensor or None."""
+        if not getattr(self.cache, "paged", False):
+            return
+        ids = None if ids_cpu is None else [int(x) for x in ids_cpu.view(-1).tolist()]
+        for device, w in sorted(self.workers.items()):
+            w.send("pool-identity", (row, salt, lora_id, ids))
+            w.recv()
+        self.cache.set_slot_identity(row, salt, lora_id, ids)
 
     @_fanout_drain
     def clone_row(self, src, dst, p):

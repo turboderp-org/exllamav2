@@ -1825,6 +1825,9 @@ class Gemma4AssistantDrafter:
                 self.target._drain_pending_replies()
             print(f"[mtp-drafter] graph capture failed ({type(e).__name__}: {e}); "
                   f"eager fallback", flush = True)
+            if os.environ.get("EXL2_MTP_CAPDBG", "0") != "0":
+                import traceback
+                traceback.print_exc()
 
     def _draft_window_graph(self, last_token, last_state, pos, window):
         # Miss-rate probe (every _PROBE_EVERY windows): one eager first step, dual

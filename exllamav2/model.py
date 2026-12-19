@@ -1362,6 +1362,13 @@ class ExLlamaV2:
                 cache.begin_prefill_staging(past_len + q_len)
                 _i8_own_staging = True
 
+        # Unified paged pool: bind/grow the slot lineage to the write frontier and
+        # refresh the device page tables before the eager chunk loop writes KV
+        # (prefill chunks and the eager decode fallback alike).
+        if getattr(cache, "paged", False):
+            self._pool_prepare(cache, [past_len], [getattr(cache, "window_beg", 0)],
+                               [0], q_len)
+
         # Split sequence
 
         result = None
@@ -1450,12 +1457,22 @@ class ExLlamaV2:
                     _shift = ((_overflow + _page - 1) // _page) * _page
                     assert 0 < _shift <= _ring, \
                         f"BUG 94: bad SWA ring shift {_shift} (ring {_ring})"
-                    if _shift < _ring:
-                        for _li in range(len(_swa)):
-                            if _swa[_li]:
-                                cache.shift_ring(_li, _shift)
-                    # _shift == _ring is a full rotation: the ring data is unchanged.
-                    cache.window_beg += _shift
+                    if getattr(cache, "paged", False):
+                        # Whole-slot page-table rotation (all SWA layers share one
+                        # logical page space); re-sync the device table for the kernels.
+                        if _shift < _ring:
+                            cache.swa_shift(0, _shift)
+                        else:
+                            cache.window_begs[0] += _shift
+                        cache.window_beg = cache.window_begs[0]
+                        self.tp_context.set_page_tables("swa", [cache.pt_swa[0]])
+                    else:
+                        if _shift < _ring:
+                            for _li in range(len(_swa)):
+                                if _swa[_li]:
+                                    cache.shift_ring(_li, _shift)
+                        # _shift == _ring is a full rotation: the ring data is unchanged.
+                        cache.window_beg += _shift
 
             # Limit chunk_size to keep size of attention operation <= max_attention_size
 
@@ -1635,6 +1652,45 @@ class ExLlamaV2:
             return result, last_state
 
 
+    def _pool_prepare(self, cache, seq_lens, window_begs, row_map, q_len):
+        """Unified paged pool (EXL2_KV_POOL): ensure every active slot's lineage is
+        bound and its page allocation covers this step's write frontier, then refresh
+        the stable device page-table buffers on the TP stream (BUG 43 ordering) so the
+        captured write/attention kernels and the FI plans read the current mapping.
+
+        Deterministic in (seq_lens, window_begs, row_map, q_len): every rank runs the
+        same bind/grow sequence with the same inputs, so the arena free-list allocates
+        identically and the collectives stay in lockstep with no communication. The
+        scheduler sets each slot's tenant identity (salt/lora/ids) via
+        set_slot_identity before admission; the bind below tags pages with it so
+        cross-tenant isolation holds. An unset identity defaults to the shared
+        empty-salt namespace (single-tenant / standalone harnesses)."""
+        if not getattr(cache, "paged", False):
+            return
+        ctx = self.tp_context
+        for b, r in enumerate(row_map):
+            need = int(seq_lens[b]) + q_len
+            if cache._slot_lineage[r] is None:
+                _ids = cache._slot_ids[r]
+                _ids = [] if _ids is None else _ids
+                cache.bind_lineage(r, ("slot", r), _ids, 0,
+                                   cache._slot_salt[r], cache._slot_lora[r],
+                                   window_beg=int(window_begs[b]))
+            if need > cache.seq_lens[r]:
+                cache.grow(r, need)
+        ctx.ensure_pt_buffers("full", cache.batch_size, cache.max_pages_seq)
+        ctx.ensure_pt_buffers("swa", cache.batch_size, cache.ring_pages)
+        # The paged write/attention kernels index the table by BATCH row (pt[b]),
+        # so hand them the active slots' tables mapped through row_map (the FI plan
+        # builders map identically). Content refreshed per replay at a stable address.
+        ctx.set_page_tables("full", [cache.pt_full[r] for r in row_map])
+        ctx.set_page_tables("swa", [cache.pt_swa[r] for r in row_map])
+
+    def _pool_swa_shift(self, cache, row, shift):
+        """Paged SWA ring rotation for the ring-prep call sites (whole-slot page-table
+        rotation replaces the row cache's per-layer physical memmove)."""
+        cache.swa_shift(row, shift)
+
     def _fi_tp_graph_plan(self, cache, kv_len: int, q_len: int = 1):
         """
         Refresh the FlashInfer paged attention plans for a graphed step.
@@ -1715,6 +1771,17 @@ class ExLlamaV2:
             ctx.set_geometry(m.layer_idx)
             split = ctx.get_split(BROADCAST_KV)
             k_cache, _ = cache.get_kv_state(m.layer_idx, 1, 0, 1)
+            # Unified paged pool: the FI wrapper pages into the arena via the
+            # slot page tables (mapped to batch rows through row_map). The arena
+            # page count is the logical capacity bound.
+            _paged = getattr(cache, "paged", False)
+            if _paged:
+                _pt_host = cache.pt_swa if m.sliding_window else cache.pt_full
+                _npages = cache.num_pages_swa if m.sliding_window else cache.num_pages_full
+                _pt_batch = [_pt_host[r] for r in row_map]
+            else:
+                _npages = None
+                _pt_batch = None
             for idx, (dev, a, b) in enumerate(split):
                 nq = (b - a) * m.num_key_value_groups
                 nkv = b - a
@@ -1730,7 +1797,8 @@ class ExLlamaV2:
                     if pf_key not in seen:
                         seen.add(pf_key)
                         if ctx.fi_prefill_plan(pf_key, [base + q_len for base in bases],
-                                               k_cache[idx], row_map):
+                                               k_cache[idx], row_map,
+                                               page_tables=_pt_batch, paged_npages=_npages):
                             planned = True
                     if pf_key in ctx.fi_prefill:
                         continue   # single-pass plan ready; skip the per-row wrappers
@@ -1743,7 +1811,10 @@ class ExLlamaV2:
                             for i in range(q_len):
                                 kv_lens.append(min(base + i + 1, ring_depth))
                                 rows.append(row_map[bi])
-                        if ctx.fi_decode_rows_plan(rows_key, kv_lens, rows, k_cache[idx]):
+                        if ctx.fi_decode_rows_plan(rows_key, kv_lens, rows, k_cache[idx],
+                                                   page_tables=[_pt_host[r] for r in rows]
+                                                   if _paged else None,
+                                                   paged_npages=_npages):
                             planned = True
                     if rows_key in ctx.fi_decode_rows:
                         continue
@@ -1765,7 +1836,8 @@ class ExLlamaV2:
                     if key in seen:
                         continue
                     seen.add(key)
-                    if ctx.fi_decode_plan(key, row_kvs, k_cache[idx], row_map):
+                    if ctx.fi_decode_plan(key, row_kvs, k_cache[idx], row_map,
+                                          page_tables=_pt_batch, paged_npages=_npages):
                         planned = True
         if planned:
             ctx.fi_decode_order_before_replay()
@@ -1910,6 +1982,17 @@ class ExLlamaV2:
         _wb_list = list(window_begs) if _batched else None
         _rmap = list(row_map) if row_map is not None else list(range(batch_size))
         _max_past = max(_pos_list) if _batched else past_len
+
+        # Unified paged pool: bind/grow the active lineages and refresh the device
+        # page tables OUTSIDE the capture region (host work + TP-stream copies), so
+        # the FI plans below and the captured write/attention kernels read the current
+        # logical->physical mapping at every replay.
+        if getattr(cache, "paged", False):
+            self._pool_prepare(
+                cache,
+                _pos_list if _batched else [past_len],
+                _wb_list if _batched else [getattr(cache, "window_beg", 0)],
+                _rmap, seq_len)
 
         if runner is not None:
             _kv = _max_past + seq_len
@@ -2289,15 +2372,24 @@ class ExLlamaV2:
                     _shift = ((_overflow + _page - 1) // _page) * _page
                     assert 0 < _shift <= _ring, \
                         f"forward_tp_batch: bad SWA ring shift {_shift} (ring {_ring})"
-                    if _shift < _ring:
-                        for _li in range(len(_swa)):
-                            if _swa[_li]:
-                                cache.shift_ring_row(_li, r, _shift)
-                    window_begs[b] += _shift
-                    # Persist into the cache row (not just the per-batch list) so the
-                    # next round's gather/draft and the eager row-view fallback both
-                    # see the shifted origin. Other slots' rows are untouched.
-                    cache.window_begs[r] = window_begs[b]
+                    if getattr(cache, "paged", False):
+                        # Whole-slot page-table rotation (shift_ring_row is a no-op
+                        # for the pool); swa_shift advances window_begs[r] itself.
+                        if _shift < _ring:
+                            cache.swa_shift(r, _shift)
+                        else:
+                            cache.window_begs[r] += _shift
+                        window_begs[b] = cache.window_begs[r]
+                    else:
+                        if _shift < _ring:
+                            for _li in range(len(_swa)):
+                                if _swa[_li]:
+                                    cache.shift_ring_row(_li, r, _shift)
+                        window_begs[b] += _shift
+                        # Persist into the cache row (not just the per-batch list) so the
+                        # next round's gather/draft and the eager row-view fallback both
+                        # see the shifted origin. Other slots' rows are untouched.
+                        cache.window_begs[r] = window_begs[b]
 
         attn_params = ExLlamaV2Attention.Params(B, q_len, seq_lens[0], None, None)
         # Batch metadata for the EAGER warmup passes inside graph capture: the eager
@@ -2377,12 +2469,24 @@ class ExLlamaV2:
                     _shift = ((_overflow + _page - 1) // _page) * _page
                     assert 0 < _shift <= _ring, \
                         f"forward_prefill_batch: bad SWA ring shift {_shift} (ring {_ring})"
-                    if _shift < _ring:
-                        for _li in range(len(_swa)):
-                            if _swa[_li]:
-                                cache.shift_ring_row(_li, r, _shift)
-                    window_begs[b] += _shift
-                    cache.window_begs[r] = window_begs[b]
+                    if getattr(cache, "paged", False):
+                        if _shift < _ring:
+                            cache.swa_shift(r, _shift)
+                        else:
+                            cache.window_begs[r] += _shift
+                        window_begs[b] = cache.window_begs[r]
+                    else:
+                        if _shift < _ring:
+                            for _li in range(len(_swa)):
+                                if _swa[_li]:
+                                    cache.shift_ring_row(_li, r, _shift)
+                        window_begs[b] += _shift
+                        cache.window_begs[r] = window_begs[b]
+
+        # Unified paged pool: grow the active lineages + refresh device page tables
+        # before the eager batched module loop writes KV.
+        if getattr(cache, "paged", False):
+            self._pool_prepare(cache, seq_lens, window_begs, row_map, q_len)
 
         attn_params = ExLlamaV2Attention.Params(B, q_len, seq_lens[0], None, None)
         attn_params.batch_seq_lens = list(seq_lens)

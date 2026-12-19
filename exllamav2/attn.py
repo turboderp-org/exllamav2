@@ -9,7 +9,7 @@ from exllamav2.layernorm import ExLlamaV2LayerNorm
 from exllamav2.headnorm import ExLlamaV2HeadNorm
 from exllamav2.linear import ExLlamaV2Linear
 from exllamav2.cache import ExLlamaV2CacheBase, ExLlamaV2Cache_SWA, kv_i8_group, \
-    kvq_quant_new, kvq_dequant, kvq_attn, kv_pair_bits
+    kvq_quant_new, kvq_dequant, kvq_attn, kv_pair_bits, kv_write_paged
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.lora import ExLlamaV2Lora
 from exllamav2.architecture import RopeStyle
@@ -2273,6 +2273,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 if has_flash_attn_with_paged and not cfg.no_flash_attn and self.head_dim <= 256 \
                         and not self.model.tp_context.graph_mode \
                         and getattr(attn_params, "batch_seq_lens", None) is None \
+                        and not getattr(cache, "paged", False) \
                         and not (hasattr(cache, "get_kv_i8")
                                  and cache.get_kv_i8(self.layer_idx)[idx] is not None):
                     # (Multi-batch capture warmup bypasses FA2: its cache_seqlens KV write
@@ -2365,6 +2366,15 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                         )
                         _i8pair = cache.get_kv_i8(self.layer_idx)[idx] \
                             if hasattr(cache, "get_kv_i8") else None
+                        # Unified paged pool: writes land in the arena via the slot
+                        # page table (batch-row-indexed, refreshed per replay by
+                        # model._pool_prepare). Row mode keeps the legacy kernels.
+                        _paged_w = getattr(cache, "paged", False)
+                        if _paged_w:
+                            _grp_w = "swa" if self.sliding_window else "full"
+                            _pt_w = self.model.tp_context.pt_tp[_grp_w][dev]
+                            _pts_w = _pt_w.shape[1]
+                            _msl_w = cache._arena_depth(_grp_w)
                         if _i8pair is not None:
                             # QUANTIZED PRIMARY: quantize the new projection rows
                             # straight into the primary cache -- no full-depth fp16
@@ -2375,9 +2385,18 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 k[idx], v[idx], _ki, _vi, _ks, _vs,
                                 _write_pos, batch_size, q_len,
                                 k[idx].shape[2], self.head_dim,
-                                self.model.tp_context.row_map_tp.get(
+                                None if _paged_w else self.model.tp_context.row_map_tp.get(
                                     dev, self.model.tp_context.row_map
-                                )
+                                ),
+                                page_table=_pt_w if _paged_w else None,
+                                pt_stride=_pts_w if _paged_w else 0,
+                                max_seq_len=_msl_w if _paged_w else 0
+                            )
+                        elif _paged_w:
+                            kv_write_paged(
+                                k[idx], v[idx], k_cache[idx], v_cache[idx],
+                                _write_pos, _pt_w, _pts_w, batch_size, q_len,
+                                k[idx].shape[2], self.head_dim, _msl_w
                             )
                         else:
                             ext_c.kv_write(
@@ -2435,15 +2454,20 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 dev, self.model.tp_context.row_map
                             )
                             _win = self.sliding_window or 0
+                            _pt_a = _pt_w if _paged_w else None
+                            _pts_a = _pts_w if _paged_w else 0
+                            _msl_a = _msl_w if _paged_w else 0
                             if q_len == 1:
                                 attn_output = self._attn_int8_decode(
                                     q[idx], dev, batch_size, _kvl, _i8pair, _rm,
-                                    window = _win
+                                    window = _win,
+                                    page_table = _pt_a, pt_stride = _pts_a, max_seq_len = _msl_a
                                 )
                             else:
                                 attn_output = self._attn_int8_verify(
                                     q[idx], dev, batch_size, q_len, _kvl, _i8pair, _rm,
-                                    window = _win
+                                    window = _win,
+                                    page_table = _pt_a, pt_stride = _pts_a, max_seq_len = _msl_a
                                 )
                         elif (_fi_hd and q_len == 1
                                 and (_fi_key + (batch_size,)) in _ctx.fi_decode):
@@ -2572,258 +2596,263 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 mask_override = _graph_mask
                             )
                     else:
-                        # BUG 99: sliding layers keep K/V in a ring (kv_state_size deep),
-                        # not a full-length buffer. Write at the ring-relative offset
-                        # (past_len - window_beg), mirroring the flash branch's _rel: the
-                        # absolute offset runs past the ring on the second prefill chunk
-                        # (empty-slice copy crash) and corrupts KV from then on. The chunk
-                        # loop's shift protocol guarantees the write fits in [0, ring);
-                        # a negative rel only drops leading rows of the chunk.
-                        _swa_win = self.sliding_window if self.sliding_window else 0
-                        _bsl = getattr(attn_params, "batch_seq_lens", None)
-                        _i8pair_e = cache.get_kv_i8(self.layer_idx)[idx] \
-                            if hasattr(cache, "get_kv_i8") else None
-                        if _bsl is not None:
-                            # Multi-batch capture WARMUP (eager): write each batch row's
-                            # K/V to its OWN cache row at its OWN position (ring-relative
-                            # for SWA), so the warmup is an idempotent rewrite of exactly
-                            # what the captured graph step writes. The attention below
-                            # reads a common in-bounds prefix (warmup values are discarded;
-                            # only the KV side effect persists).
-                            _rmap = attn_params.batch_row_map
-                            _wbs = attn_params.batch_window_begs
-                            _max_end = 0
-                            _pos_list, _r_list, _ends_list = [], [], []
-                            _bp_stage = q_len > 32 and cache.i8_staging_active()
-                            for _bi in range(batch_size):
-                                _r = _rmap[_bi]
-                                if _swa_win:
-                                    _rel_b = _bsl[_bi] - _wbs[_bi]
-                                    _drop_b = max(0, -_rel_b)
-                                    _ca_b = max(0, _rel_b)
-                                else:
-                                    _drop_b = 0
-                                    _ca_b = _bsl[_bi]
-                                _cb_b = _ca_b + q_len - _drop_b
+                        if getattr(cache, "paged", False):
+                            attn_output = self._attn_tp_eager_paged(
+                                q[idx], k[idx], v[idx], cache, dev, batch_size, q_len,
+                                attn_params, cfg)
+                        else:
+                            # BUG 99: sliding layers keep K/V in a ring (kv_state_size deep),
+                            # not a full-length buffer. Write at the ring-relative offset
+                            # (past_len - window_beg), mirroring the flash branch's _rel: the
+                            # absolute offset runs past the ring on the second prefill chunk
+                            # (empty-slice copy crash) and corrupts KV from then on. The chunk
+                            # loop's shift protocol guarantees the write fits in [0, ring);
+                            # a negative rel only drops leading rows of the chunk.
+                            _swa_win = self.sliding_window if self.sliding_window else 0
+                            _bsl = getattr(attn_params, "batch_seq_lens", None)
+                            _i8pair_e = cache.get_kv_i8(self.layer_idx)[idx] \
+                                if hasattr(cache, "get_kv_i8") else None
+                            if _bsl is not None:
+                                # Multi-batch capture WARMUP (eager): write each batch row's
+                                # K/V to its OWN cache row at its OWN position (ring-relative
+                                # for SWA), so the warmup is an idempotent rewrite of exactly
+                                # what the captured graph step writes. The attention below
+                                # reads a common in-bounds prefix (warmup values are discarded;
+                                # only the KV side effect persists).
+                                _rmap = attn_params.batch_row_map
+                                _wbs = attn_params.batch_window_begs
+                                _max_end = 0
+                                _pos_list, _r_list, _ends_list = [], [], []
+                                _bp_stage = q_len > 32 and cache.i8_staging_active()
+                                for _bi in range(batch_size):
+                                    _r = _rmap[_bi]
+                                    if _swa_win:
+                                        _rel_b = _bsl[_bi] - _wbs[_bi]
+                                        _drop_b = max(0, -_rel_b)
+                                        _ca_b = max(0, _rel_b)
+                                    else:
+                                        _drop_b = 0
+                                        _ca_b = _bsl[_bi]
+                                    _cb_b = _ca_b + q_len - _drop_b
+                                    if _i8pair_e is not None:
+                                        _pos_list.append(_ca_b)
+                                        _r_list.append(_r)
+                                        # Batched prefill reads fp16 staging per row
+                                        # (_attn_batch_prefill); fill it alongside the
+                                        # quantized primary. A persistent fp16 side / SWA
+                                        # ring (k_cache not None) is written in place; an
+                                        # INT8-primary full layer (k_cache None) uses the
+                                        # SAME per-row lazy staging as the serial prefill
+                                        # path -- one row/layer materialized on demand --
+                                        # instead of a whole-cache batch-width allocation,
+                                        # which OOMs deep batched prefills on a packed rig.
+                                        if _bp_stage:
+                                            if k_cache[idx] is not None:
+                                                k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                                    k[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                                v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                                    v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                            else:
+                                                cache._stage_layer_lazy(_r, self.layer_idx)
+                                                _sk = cache._i8_stage_k[_r][self.layer_idx]
+                                                _sv = cache._i8_stage_v[_r][self.layer_idx]
+                                                _sk[0, _ca_b:_cb_b, :, :].copy_(
+                                                    k[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                                _sv[0, _ca_b:_cb_b, :, :].copy_(
+                                                    v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                            cache.note_i8_fill(_r, _cb_b)
+                                    else:
+                                        k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                            k[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                        v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                            v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                    _ends_list.append(_cb_b)
+                                    _max_end = max(_max_end, _cb_b)
                                 if _i8pair_e is not None:
-                                    _pos_list.append(_ca_b)
-                                    _r_list.append(_r)
-                                    # Batched prefill reads fp16 staging per row
-                                    # (_attn_batch_prefill); fill it alongside the
-                                    # quantized primary. A persistent fp16 side / SWA
-                                    # ring (k_cache not None) is written in place; an
-                                    # INT8-primary full layer (k_cache None) uses the
-                                    # SAME per-row lazy staging as the serial prefill
-                                    # path -- one row/layer materialized on demand --
-                                    # instead of a whole-cache batch-width allocation,
-                                    # which OOMs deep batched prefills on a packed rig.
-                                    if _bp_stage:
-                                        if k_cache[idx] is not None:
-                                            k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
-                                                k[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                            v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
-                                                v[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                        else:
-                                            cache._stage_layer_lazy(_r, self.layer_idx)
-                                            _sk = cache._i8_stage_k[_r][self.layer_idx]
-                                            _sv = cache._i8_stage_v[_r][self.layer_idx]
-                                            _sk[0, _ca_b:_cb_b, :, :].copy_(
-                                                k[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                            _sv[0, _ca_b:_cb_b, :, :].copy_(
-                                                v[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                        cache.note_i8_fill(_r, _cb_b)
-                                else:
-                                    k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
-                                        k[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                    v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
-                                        v[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                _ends_list.append(_cb_b)
-                                _max_end = max(_max_end, _cb_b)
-                            if _i8pair_e is not None:
-                                _ki, _vi, _ks, _vs = _i8pair_e
-                                kvq_quant_new(
-                                    k[idx], v[idx], _ki, _vi, _ks, _vs,
-                                    torch.tensor(_pos_list, dtype = torch.int32, device = dev),
-                                    batch_size, q_len, k[idx].shape[2], self.head_dim,
-                                    torch.tensor(_r_list, dtype = torch.int32, device = dev)
-                                )
-                            _drop = 0
-                            cache_a = max(0, _max_end - q_len)
-                            cache_b = cache_a + q_len
-                        else:
-                            if _swa_win:
-                                _rel = attn_params.past_len - getattr(cache, "window_beg", 0)
-                                _drop = max(0, -_rel)
-                                cache_a = max(0, _rel)
-                            else:
+                                    _ki, _vi, _ks, _vs = _i8pair_e
+                                    kvq_quant_new(
+                                        k[idx], v[idx], _ki, _vi, _ks, _vs,
+                                        torch.tensor(_pos_list, dtype = torch.int32, device = dev),
+                                        batch_size, q_len, k[idx].shape[2], self.head_dim,
+                                        torch.tensor(_r_list, dtype = torch.int32, device = dev)
+                                    )
                                 _drop = 0
-                                cache_a = attn_params.past_len
-                            cache_b = cache_a + q_len - _drop
-                            if _i8pair_e is not None:
-                                # QUANTIZED PRIMARY: quantize the new rows straight into
-                                # the primary cache. During prefill the fp16 staging ALSO
-                                # gets the rows (the fp16 prefill attention reads it); the
-                                # per-chunk quantize keeps the primary consistent at every
-                                # chunk boundary, so end_prefill_staging is a pure free.
-                                _ki, _vi, _ks, _vs = _i8pair_e
-                                kvq_quant_new(
-                                    k[idx][:, _drop:, :, :].contiguous(),
-                                    v[idx][:, _drop:, :, :].contiguous(),
-                                    _ki, _vi, _ks, _vs,
-                                    torch.tensor([cache_a], dtype = torch.int32, device = dev),
-                                    batch_size, q_len - _drop, k[idx].shape[2], self.head_dim,
-                                    none_tensor
-                                )
-                                if cache.i8_staging_active():
-                                    k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(
-                                        k[idx][:, _drop:, :, :])
-                                    v_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(
-                                        v[idx][:, _drop:, :, :])
-                                    for _bi in range(batch_size):
-                                        cache.note_i8_fill(_bi, cache_b)
+                                cache_a = max(0, _max_end - q_len)
+                                cache_b = cache_a + q_len
                             else:
-                                k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(k[idx][:, _drop:, :, :])
-                                v_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(v[idx][:, _drop:, :, :])
-                        if _dbg:
-                            _cd.mark("attn:kvwrite", dev,
-                                     "L%s dev=%s cache_a=%s cache_b=%s q=%s drop=%s i8=%s swa=%s"
-                                     % (self.layer_idx, dev, cache_a, cache_b, q_len, _drop,
-                                        _i8pair_e is not None, bool(_swa_win)))
-                        # Per-batch-row staging check: a decode/verify round for NON-
-                        # prefilling rows must read the INT8 primary even while ANOTHER
-                        # row is prefilling. The old global i8_staging_active() routed
-                        # this whole batch to the fp16 staging path whenever ANY row was
-                        # prefilling -- but these rows' staging slices are stale/zero
-                        # (their real KV is INT8 primary) -> wrong attention -> repetition
-                        # loop. Only rows actually being prefilled need fp16 staging.
-                        if _bsl is not None:
-                            _stage_active = any(cache.i8_staging_active(_r)
-                                                for _r in attn_params.batch_row_map[:batch_size])
-                        else:
-                            _stage_active = cache.i8_staging_active()
-                        if _bsl is not None and q_len > 32:
-                            # BATCHED PREFILL (B>1, large q_len, unequal prefixes):
-                            # per-row attention over each row's own fp16 staging KV
-                            # prefix + chunk (exact, no common-prefix approximation).
-                            attn_output = self._attn_batch_prefill(
-                                q[idx], k_cache[idx], v_cache[idx], dev,
-                                batch_size, q_len, _ends_list, _rmap,
-                                window = _swa_win,
-                                cache = cache, layer_idx = self.layer_idx)
-                        elif (_i8pair_e is not None
-                                and (q_len == 1 or not _stage_active)):
-                            # QUANTIZED PRIMARY eager attention: decode (q_len=1) and
-                            # verify (q_len>1, no fp16 staging for THESE rows) read the
-                            # packed cache directly. Prefill chunks (staging active for
-                            # their rows) fall through to the fp16 paths below. SWA rings
-                            # pass the ring-relative frontier (cache_b) + window clamp.
-                            _rmap_e = torch.tensor(attn_params.batch_row_map,
-                                                   dtype = torch.int32, device = dev) \
-                                if _bsl is not None else None
-                            if q_len == 1:
-                                _kvl = torch.full((batch_size,), cache_b,
-                                                  dtype = torch.int32, device = dev)
-                                attn_output = self._attn_int8_decode(
-                                    q[idx], dev, batch_size, _kvl, _i8pair_e, _rmap_e,
-                                    window = _swa_win)
-                            else:
-                                if _bsl is not None:
-                                    _wbs_e = attn_params.batch_window_begs
-                                    _kvl = torch.tensor(
-                                        [(_bsl[_bi] - _wbs_e[_bi] if _swa_win else _bsl[_bi])
-                                         + q_len for _bi in range(batch_size)],
-                                        dtype = torch.int32, device = dev)
+                                if _swa_win:
+                                    _rel = attn_params.past_len - getattr(cache, "window_beg", 0)
+                                    _drop = max(0, -_rel)
+                                    cache_a = max(0, _rel)
                                 else:
+                                    _drop = 0
+                                    cache_a = attn_params.past_len
+                                cache_b = cache_a + q_len - _drop
+                                if _i8pair_e is not None:
+                                    # QUANTIZED PRIMARY: quantize the new rows straight into
+                                    # the primary cache. During prefill the fp16 staging ALSO
+                                    # gets the rows (the fp16 prefill attention reads it); the
+                                    # per-chunk quantize keeps the primary consistent at every
+                                    # chunk boundary, so end_prefill_staging is a pure free.
+                                    _ki, _vi, _ks, _vs = _i8pair_e
+                                    kvq_quant_new(
+                                        k[idx][:, _drop:, :, :].contiguous(),
+                                        v[idx][:, _drop:, :, :].contiguous(),
+                                        _ki, _vi, _ks, _vs,
+                                        torch.tensor([cache_a], dtype = torch.int32, device = dev),
+                                        batch_size, q_len - _drop, k[idx].shape[2], self.head_dim,
+                                        none_tensor
+                                    )
+                                    if cache.i8_staging_active():
+                                        k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(
+                                            k[idx][:, _drop:, :, :])
+                                        v_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(
+                                            v[idx][:, _drop:, :, :])
+                                        for _bi in range(batch_size):
+                                            cache.note_i8_fill(_bi, cache_b)
+                                else:
+                                    k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(k[idx][:, _drop:, :, :])
+                                    v_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(v[idx][:, _drop:, :, :])
+                            if _dbg:
+                                _cd.mark("attn:kvwrite", dev,
+                                         "L%s dev=%s cache_a=%s cache_b=%s q=%s drop=%s i8=%s swa=%s"
+                                         % (self.layer_idx, dev, cache_a, cache_b, q_len, _drop,
+                                            _i8pair_e is not None, bool(_swa_win)))
+                            # Per-batch-row staging check: a decode/verify round for NON-
+                            # prefilling rows must read the INT8 primary even while ANOTHER
+                            # row is prefilling. The old global i8_staging_active() routed
+                            # this whole batch to the fp16 staging path whenever ANY row was
+                            # prefilling -- but these rows' staging slices are stale/zero
+                            # (their real KV is INT8 primary) -> wrong attention -> repetition
+                            # loop. Only rows actually being prefilled need fp16 staging.
+                            if _bsl is not None:
+                                _stage_active = any(cache.i8_staging_active(_r)
+                                                    for _r in attn_params.batch_row_map[:batch_size])
+                            else:
+                                _stage_active = cache.i8_staging_active()
+                            if _bsl is not None and q_len > 32:
+                                # BATCHED PREFILL (B>1, large q_len, unequal prefixes):
+                                # per-row attention over each row's own fp16 staging KV
+                                # prefix + chunk (exact, no common-prefix approximation).
+                                attn_output = self._attn_batch_prefill(
+                                    q[idx], k_cache[idx], v_cache[idx], dev,
+                                    batch_size, q_len, _ends_list, _rmap,
+                                    window = _swa_win,
+                                    cache = cache, layer_idx = self.layer_idx)
+                            elif (_i8pair_e is not None
+                                    and (q_len == 1 or not _stage_active)):
+                                # QUANTIZED PRIMARY eager attention: decode (q_len=1) and
+                                # verify (q_len>1, no fp16 staging for THESE rows) read the
+                                # packed cache directly. Prefill chunks (staging active for
+                                # their rows) fall through to the fp16 paths below. SWA rings
+                                # pass the ring-relative frontier (cache_b) + window clamp.
+                                _rmap_e = torch.tensor(attn_params.batch_row_map,
+                                                       dtype = torch.int32, device = dev) \
+                                    if _bsl is not None else None
+                                if q_len == 1:
                                     _kvl = torch.full((batch_size,), cache_b,
                                                       dtype = torch.int32, device = dev)
-                                attn_output = self._attn_int8_verify(
-                                    q[idx], dev, batch_size, q_len, _kvl, _i8pair_e, _rmap_e,
-                                    window = _swa_win)
-                        elif _swa_win:
-                            _ql = q_len - _drop
-                            _fi_swa = (
-                                use_flashinfer(cfg)
-                                and not cfg.attn_logit_softcapping
-                                and attn_backend.FlashInferPaged.supports(
-                                    self.head_dim, q[idx].shape[2], k_cache[idx].shape[2],
-                                    128, q[idx].dtype)
-                            )
-                            if _fi_swa:
-                                # PREFILL PERF: FI fa2 windowed prefill instead of the
-                                # torch path below -- tiled fp16 kernels, no per-chunk
-                                # (ql x cache_b) fp32 mask + scores materialization per
-                                # layer (50 SWA layers x every chunk at long prompts).
-                                # causal=True aligns the query block to the END of the
-                                # ring prefix (row i sees keys <= cache_a + _drop + i);
-                                # window_left is INCLUSIVE, hence sliding_window - 1.
-                                attn_output = attn_backend.smart_prefill(
-                                    q[idx][:, _drop:, :, :],
-                                    k_cache[idx][:batch_size, :cache_b, :, :],
-                                    v_cache[idx][:batch_size, :cache_b, :, :],
-                                    sm_scale = self.scaling,
-                                    causal = True,
-                                    window_left = _swa_win - 1,
+                                    attn_output = self._attn_int8_decode(
+                                        q[idx], dev, batch_size, _kvl, _i8pair_e, _rmap_e,
+                                        window = _swa_win)
+                                else:
+                                    if _bsl is not None:
+                                        _wbs_e = attn_params.batch_window_begs
+                                        _kvl = torch.tensor(
+                                            [(_bsl[_bi] - _wbs_e[_bi] if _swa_win else _bsl[_bi])
+                                             + q_len for _bi in range(batch_size)],
+                                            dtype = torch.int32, device = dev)
+                                    else:
+                                        _kvl = torch.full((batch_size,), cache_b,
+                                                          dtype = torch.int32, device = dev)
+                                    attn_output = self._attn_int8_verify(
+                                        q[idx], dev, batch_size, q_len, _kvl, _i8pair_e, _rmap_e,
+                                        window = _swa_win)
+                            elif _swa_win:
+                                _ql = q_len - _drop
+                                _fi_swa = (
+                                    use_flashinfer(cfg)
+                                    and not cfg.attn_logit_softcapping
+                                    and attn_backend.FlashInferPaged.supports(
+                                        self.head_dim, q[idx].shape[2], k_cache[idx].shape[2],
+                                        128, q[idx].dtype)
                                 )
-                            else:
-                                # Windowed causal mask over the written ring prefix, in ring
-                                # coordinates (same geometry as the graph-mode mask above).
-                                # mask_override makes _attn_torch skip its static last-window
-                                # slice, which would misalign for multi-token chunks.
-                                _dev = k_cache[idx].device
-                                _qi = torch.arange(_ql, device = _dev).view(_ql, 1) + cache_a
-                                _kj = torch.arange(cache_b, device = _dev).view(1, cache_b)
-                                _ok = (_kj <= _qi) & (_kj > _qi - _swa_win)
-                                _swa_mask = torch.where(
-                                    _ok, 0.0, -65504.0
-                                ).to(torch.half).view(1, 1, _ql, cache_b)
-                                attn_output = self._attn_torch(
+                                if _fi_swa:
+                                    # PREFILL PERF: FI fa2 windowed prefill instead of the
+                                    # torch path below -- tiled fp16 kernels, no per-chunk
+                                    # (ql x cache_b) fp32 mask + scores materialization per
+                                    # layer (50 SWA layers x every chunk at long prompts).
+                                    # causal=True aligns the query block to the END of the
+                                    # ring prefix (row i sees keys <= cache_a + _drop + i);
+                                    # window_left is INCLUSIVE, hence sliding_window - 1.
+                                    attn_output = attn_backend.smart_prefill(
+                                        q[idx][:, _drop:, :, :],
+                                        k_cache[idx][:batch_size, :cache_b, :, :],
+                                        v_cache[idx][:batch_size, :cache_b, :, :],
+                                        sm_scale = self.scaling,
+                                        causal = True,
+                                        window_left = _swa_win - 1,
+                                    )
+                                else:
+                                    # Windowed causal mask over the written ring prefix, in ring
+                                    # coordinates (same geometry as the graph-mode mask above).
+                                    # mask_override makes _attn_torch skip its static last-window
+                                    # slice, which would misalign for multi-token chunks.
+                                    _dev = k_cache[idx].device
+                                    _qi = torch.arange(_ql, device = _dev).view(_ql, 1) + cache_a
+                                    _kj = torch.arange(cache_b, device = _dev).view(1, cache_b)
+                                    _ok = (_kj <= _qi) & (_kj > _qi - _swa_win)
+                                    _swa_mask = torch.where(
+                                        _ok, 0.0, -65504.0
+                                    ).to(torch.half).view(1, 1, _ql, cache_b)
+                                    attn_output = self._attn_torch(
+                                        batch_size,
+                                        _ql,
+                                        q[idx][:, _drop:, :, :],
+                                        k_cache[idx][:batch_size, :cache_b, :, :],
+                                        v_cache[idx][:batch_size, :cache_b, :, :],
+                                        attn_params,
+                                        cfg,
+                                        mask_override = _swa_mask
+                                    )
+                            elif _fi_hd and q_len == 1 and batch_size == 1:
+                                # PERF: hd512 single-token decode via FlashInfer single_decode
+                                # (~5x faster than the torch GEMV at 16k, gap widens with ctx).
+                                attn_output = self._attn_flashinfer_decode(
+                                    q[idx], k_cache[idx], v_cache[idx], cache_b, dev
+                                )
+                            elif (_fi_hd and q_len > 1 and batch_size == 1
+                                    and not self.sliding_window
+                                    and _i8pair_e is None
+                                    and os.environ.get("EXL2_VERIFY_HD512_SPLIT", "0") != "0"
+                                    and q_len * self.num_key_value_groups <= 32):
+                                attn_output = self._attn_verify_split(
+                                    q[idx], k_cache[idx], v_cache[idx], q_len, dev
+                                )
+                            elif _fi_hd:
+                                # hd512 prefill / MTP verify window via FlashInfer prefill
+                                # (ragged hd512 verified eager, cos 1.0). Eager only: graphed
+                                # multi-token hd512 keeps the torch mask path above.
+                                attn_output = self._attn_flash(
                                     batch_size,
-                                    _ql,
-                                    q[idx][:, _drop:, :, :],
+                                    q_len,
+                                    q[idx],
                                     k_cache[idx][:batch_size, :cache_b, :, :],
                                     v_cache[idx][:batch_size, :cache_b, :, :],
                                     attn_params,
                                     cfg,
-                                    mask_override = _swa_mask
+                                    causal = True
                                 )
-                        elif _fi_hd and q_len == 1 and batch_size == 1:
-                            # PERF: hd512 single-token decode via FlashInfer single_decode
-                            # (~5x faster than the torch GEMV at 16k, gap widens with ctx).
-                            attn_output = self._attn_flashinfer_decode(
-                                q[idx], k_cache[idx], v_cache[idx], cache_b, dev
-                            )
-                        elif (_fi_hd and q_len > 1 and batch_size == 1
-                                and not self.sliding_window
-                                and _i8pair_e is None
-                                and os.environ.get("EXL2_VERIFY_HD512_SPLIT", "0") != "0"
-                                and q_len * self.num_key_value_groups <= 32):
-                            attn_output = self._attn_verify_split(
-                                q[idx], k_cache[idx], v_cache[idx], q_len, dev
-                            )
-                        elif _fi_hd:
-                            # hd512 prefill / MTP verify window via FlashInfer prefill
-                            # (ragged hd512 verified eager, cos 1.0). Eager only: graphed
-                            # multi-token hd512 keeps the torch mask path above.
-                            attn_output = self._attn_flash(
-                                batch_size,
-                                q_len,
-                                q[idx],
-                                k_cache[idx][:batch_size, :cache_b, :, :],
-                                v_cache[idx][:batch_size, :cache_b, :, :],
-                                attn_params,
-                                cfg,
-                                causal = True
-                            )
-                        else:
-                            attn_output = self._attn_torch(
-                                batch_size,
-                                q_len,
-                                q[idx],
-                                k_cache[idx][:batch_size, :cache_b, :, :],
-                                v_cache[idx][:batch_size, :cache_b, :, :],
-                                attn_params,
-                                cfg
-                            )
+                            else:
+                                attn_output = self._attn_torch(
+                                    batch_size,
+                                    q_len,
+                                    q[idx],
+                                    k_cache[idx][:batch_size, :cache_b, :, :],
+                                    v_cache[idx][:batch_size, :cache_b, :, :],
+                                    attn_params,
+                                    cfg
+                                )
             else:
                 if use_flash_attn:
                     # _attn_flash dispatches to FlashInfer (or flash-attn when available) and
@@ -3302,8 +3331,119 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             outs.append(ob)
         return torch.cat(outs, dim = 0)
 
+    def _attn_tp_eager_paged(self, q, k, v, cache, dev, batch_size, q_len,
+                             attn_params, cfg):
+        """Eager (non-graph) TP attention over the unified paged pool. Writes each
+        batch row's chunk into the arena via its slot page table, then attends the
+        row's logical prefix. INT8-primary full layers keep the production fp16
+        prefill staging (incremental dequant of the committed prefix from the pages,
+        fresh chunk written fp16) so the FI prefill attention is unchanged; fp16 SWA
+        rings gather their bounded window for the windowed prefill kernel. Per-row
+        processing serves both the serial scalar path and batched eager forwards."""
+        i = self.layer_idx
+        swa = self.sliding_window
+        group = cache.group_of(i)
+        pt = self.model.tp_context.pt_tp[group][dev]
+        pts = pt.shape[1]
+        msl = cache._arena_depth(group)
+        kvh = k.shape[2]
+        hd = self.head_dim
+        i8pair = cache.kv_i8.get(i)
+        quant = i8pair is not None and not (cache._kv_persist[i][0] and cache._kv_persist[i][1])
+        _bsl = getattr(attn_params, "batch_seq_lens", None)
+        if _bsl is not None:
+            seqs = list(_bsl)
+            wbs = list(attn_params.batch_window_begs)
+            rmap = list(attn_params.batch_row_map)
+        else:
+            seqs = [attn_params.past_len]
+            wbs = [getattr(cache, "window_beg", 0)]
+            rmap = list(range(batch_size))
+
+        # --- write each row's chunk into the arena pages ---
+        for b in range(batch_size):
+            r = rmap[b]
+            past = int(seqs[b]); wb = int(wbs[b])
+            if swa:
+                rel = past - wb; drop = max(0, -rel); ca = max(0, rel)
+            else:
+                drop = 0; ca = past
+            n = q_len - drop
+            if n <= 0:
+                continue
+            kk = k[b:b + 1, drop:, :, :].contiguous()
+            vv = v[b:b + 1, drop:, :, :].contiguous()
+            pos_t = torch.tensor([ca], dtype=torch.int32, device=dev)
+            pt_row = pt[r:r + 1]
+            if quant:
+                kq, vq, ks, vs = i8pair
+                kvq_quant_new(kk, vv, kq, vq, ks, vs, pos_t, 1, n, kvh, hd, None,
+                              page_table=pt_row, pt_stride=pts, max_seq_len=msl)
+                if not swa and cache.i8_staging_active(r):
+                    cb = ca + n
+                    sk_d = cache._i8_stage_k.setdefault(r, {})
+                    sv_d = cache._i8_stage_v.setdefault(r, {})
+                    if i not in sk_d or sk_d[i].shape[1] < cb:
+                        shape = (1, max(cb, cache._i8_stage_depth.get(r, cb)), kvh, hd)
+                        sk_d[i] = torch.zeros(shape, dtype=cache.dtype, device=dev).contiguous()
+                        sv_d[i] = torch.zeros(shape, dtype=cache.dtype, device=dev).contiguous()
+                        cache._i8_stage_fill[r] = 0
+                    fill = cache._i8_stage_fill[r]
+                    if ca > fill:
+                        # Incremental prefix restore: gather the committed range out of
+                        # the pages (host table) and dequantize into the fp16 staging.
+                        (kstr, ksc), (vstr, vsc) = cache.gather_kv(r, i, fill, ca - fill)
+                        kvq_dequant(kstr, vstr, ksc, vsc,
+                                    sk_d[i][0, fill:ca], sv_d[i][0, fill:ca],
+                                    0, ca - fill, kvh, hd)
+                    sk_d[i][0, ca:cb].copy_(kk[0])
+                    sv_d[i][0, ca:cb].copy_(vv[0])
+                    cache._i8_stage_fill[r] = cb
+            else:
+                if i8pair is not None:
+                    kq, vq, ks, vs = i8pair
+                else:
+                    kq, vq = cache.key_states[i], cache.value_states[i]
+                kv_write_paged(kk, vv, kq, vq, pos_t, pt_row, pts, 1, n, kvh, hd, msl)
+
+        # --- attention per row over the paged prefix ---
+        outs = []
+        for b in range(batch_size):
+            r = rmap[b]
+            past = int(seqs[b]); wb = int(wbs[b])
+            if swa:
+                rel = past - wb; drop = max(0, -rel); ca = max(0, rel)
+            else:
+                drop = 0; ca = past
+            n = q_len - drop
+            cb = ca + n
+            qb = q[b:b + 1, drop:, :, :]
+            pt_row = pt[r:r + 1]
+            if not swa and quant and cache.i8_staging_active(r):
+                sk = cache._i8_stage_k[r][i]
+                sv = cache._i8_stage_v[r][i]
+                ao = self._attn_flash(1, n, qb, sk[:, :cb], sv[:, :cb],
+                                      attn_params, cfg, causal=True)
+            elif swa:
+                kg, vg = cache.gather_kv(r, i, wb, cb)
+                ao = attn_backend.smart_prefill(qb, kg, vg, sm_scale=self.scaling,
+                                                causal=True, window_left=swa - 1)
+            elif quant:
+                kvl = torch.tensor([cb], dtype=torch.int32, device=dev)
+                if n == 1:
+                    ao = self._attn_int8_decode(qb, dev, 1, kvl, i8pair, None, window=0,
+                                                page_table=pt_row, pt_stride=pts, max_seq_len=msl)
+                else:
+                    ao = self._attn_int8_verify(qb, dev, 1, n, kvl, i8pair, None, window=0,
+                                                page_table=pt_row, pt_stride=pts, max_seq_len=msl)
+            else:
+                kg, vg = cache.gather_kv(r, i, 0, cb)
+                ao = self._attn_flash(1, n, qb, kg, vg, attn_params, cfg, causal=True)
+            outs.append(ao)
+        return torch.cat(outs, dim=0) if len(outs) > 1 else outs[0]
+
     def _attn_int8_decode(self, q, dev, batch_size, kv_len_dev, i8pair, row_map = None,
-                          window = 0):
+                          window = 0, page_table = None, pt_stride = 0, max_seq_len = 0):
         """
         QUANTIZED PRIMARY flash-decode (q_len=1). Reads the packed primary cache
         (fewer KV bytes than fp16) with per-group fp16 scales via the fast
@@ -3311,14 +3451,16 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         serves a sliding-window ring. Graph-safe: device-side kv_len, persistent
         per-device partial buffers. row_map: logical batch row -> physical cache
         row (batched graphs over an active slot subset); None = identity (scalar /
-        row-narrowed eager paths).
+        row-narrowed eager paths). page_table: unified-pool batch-row-indexed
+        logical->physical mapping (arena storage); None = row-linear.
         """
         ctx = self.model.tp_context
         ki, vi, ks, vs = i8pair
         nq = q.shape[2]
         nkv = ki.shape[2]
         hd = self.head_dim
-        depth = ki.shape[1]
+        # Paged arena is (npages, page, kvh, hd): logical depth = npages*page.
+        depth = max_seq_len if page_table is not None else ki.shape[1]
         # Flash-decoding split count sized to FILL the GPU for the query-row
         # count, not a depth-only formula. Small-q decode (q=1, few query heads
         # per rank) underfills the SMs with max(8,min(256,depth//512)) -> the
@@ -3351,17 +3493,19 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                  o, po, pl, kv_len_dev, batch_size, 1, nq, nkv, splits,
                  self.scaling, hd,
                  row_map if row_map is not None else none_tensor,
-                 window = window)
+                 window = window,
+                 page_table = page_table, pt_stride = pt_stride, max_seq_len = max_seq_len)
         return o.view(batch_size, 1, nq * hd)
 
     def _attn_int8_verify(self, q, dev, batch_size, q_len, kv_len_dev, i8pair, row_map = None,
-                          window = 0):
+                          window = 0, page_table = None, pt_stride = 0, max_seq_len = 0):
         """
         QUANTIZED PRIMARY verify attention (q_len MTP window rows). Row r's causal
         frontier is kv_len_dev[b] - q_len + r + 1 (kv_len_dev = past + q_len, the
         frontier AFTER the window's K/V was quantized into the primary cache).
         Fast multi-warp kernel; graph-safe persistent partials, same contract as
         _attn_int8_decode. `window` > 0 serves a sliding-window ring.
+        page_table: unified-pool batch-row-indexed mapping (arena); None = row-linear.
         q: (B, q_len, nq, hd).
         """
         ctx = self.model.tp_context
@@ -3369,7 +3513,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         nq = q.shape[2]
         nkv = ki.shape[2]
         hd = self.head_dim
-        depth = ki.shape[1]
+        depth = max_seq_len if page_table is not None else ki.shape[1]
         hr = nq * q_len
         # Fill-targeted flash-decoding splits (same contract as decode): size to
         # the query-row count hr so small-q windows fill the SMs. Flows to the
@@ -3421,16 +3565,20 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # precision combination (q6, int4, mixed K/V) or a sliding-window ring
         # takes the generic quantized warp kernel.
         _legacy_i8 = (not window) and kv_pair_bits(i8pair, hd) == (8, 8)
+        _pt_v = page_table if page_table is not None else none_tensor
         if _legacy_i8 and _tc and _fa2_ok and os.environ.get("EXL2_INT8_FA2", "1") != "0":
             ext_c.int8_attn_fa2(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g)
+                                batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g,
+                                _pt_v, pt_stride, max_seq_len)
         elif _legacy_i8 and _tc512 and _g == 0 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
             ext_c.int8_attn_hmma(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
+                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm,
+                                 _pt_v, pt_stride, max_seq_len)
         else:
             kvq_attn(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
                      batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm,
-                     window = window)
+                     window = window,
+                     page_table = page_table, pt_stride = pt_stride, max_seq_len = max_seq_len)
         return o.view(batch_size, q_len, nq * hd)
 
     def _attn_verify_split(self, q, k_cache, v_cache, q_len, dev):
