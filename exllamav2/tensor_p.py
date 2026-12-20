@@ -455,7 +455,8 @@ class TPContext:
         return total
 
     def fi_decode_plan(self, key, kv_lens, k_cache_dev: torch.Tensor,
-                       row_map = None, page_tables = None, paged_npages = None) -> bool:
+                       row_map = None, page_tables = None, paged_npages = None,
+                       softcap = None) -> bool:
         """
         Plan the shared per-device FlashInfer paged decode wrapper for this step.
 
@@ -569,7 +570,7 @@ class TPContext:
                 page_size = page,
                 pos_encoding_mode = "NONE",
                 window_left = window_left,
-                logits_soft_cap = None,
+                logits_soft_cap = softcap,
                 sm_scale = scale,
                 q_data_type = torch.half,
                 kv_data_type = k_cache_dev.dtype,
@@ -626,7 +627,8 @@ class TPContext:
         return out.view(B, 1, q.shape[2] * hd)
 
     def fi_prefill_plan(self, key, kv_lens, k_cache_dev: torch.Tensor,
-                        row_map = None, page_tables = None, paged_npages = None) -> bool:
+                        row_map = None, page_tables = None, paged_npages = None,
+                        softcap = None) -> bool:
         """
         BUG 107: plan the shared per-device FlashInfer paged PREFILL wrapper for the
         graphed MTP verify window (q_len > 1). Host-side work, OUTSIDE the capture, before
@@ -717,7 +719,7 @@ class TPContext:
                 causal = True,
                 pos_encoding_mode = "NONE",
                 window_left = window_left,
-                logits_soft_cap = None,
+                logits_soft_cap = softcap,
                 sm_scale = scale,
                 q_data_type = torch.half,
                 kv_data_type = k_cache_dev.dtype,
@@ -749,7 +751,7 @@ class TPContext:
         return out.view(B, q_len, q.shape[2] * hd)
 
     def fi_decode_rows_plan(self, key, kv_lens, rows, k_cache_dev: torch.Tensor,
-                            page_tables = None, paged_npages = None) -> bool:
+                            page_tables = None, paged_npages = None, softcap = None) -> bool:
         """
         Batched per-row windowed DECODE for the graphed SWA verify window (q_len > 1,
         B > 1): one BatchDecode wrapper serving B*q_len "requests", request (b, i) being
@@ -825,7 +827,7 @@ class TPContext:
                 page_size = page,
                 pos_encoding_mode = "NONE",
                 window_left = window_left,
-                logits_soft_cap = None,
+                logits_soft_cap = softcap,
                 sm_scale = scale,
                 q_data_type = torch.half,
                 kv_data_type = k_cache_dev.dtype,

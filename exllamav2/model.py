@@ -1608,7 +1608,12 @@ class ExLlamaV2:
                                        dtype = ca.dtype, pin_memory = True)
                     self._dflash_aux_staging = stag
                 stag[:, chunk_begin:chunk_end].copy_(ca, non_blocking = True)
-                row_aux = stag
+                # Grow-only staging persists across forwards: a shorter forward (the
+                # DFlash heal re-commit is 1 token) reuses a longer buffer and only
+                # overwrites its own rows. Return JUST this forward's q_len rows, not
+                # the whole buffer -- the stale tail otherwise inflates feed_context's
+                # ctx_len (base_pos + n_prompt) and trips the drafter anchor assert.
+                row_aux = stag[:, :q_len]
 
             # State export: a single-chunk forward hands back the GPU tensor unchanged
             # (the graphed bonus/verify static-buffer contract). A multi-chunk prefill
@@ -1789,26 +1794,73 @@ class ExLlamaV2:
             # so the graphed replicated decode reads a per-step-refreshed plan instead
             # of a baked kv_len (the second-prompt cuGraphLaunch illegal-access bug).
             if getattr(m, "_tp_replicated", False):
-                if q_len == 1:
-                    dev = m.device_idx
-                    wl = (m.sliding_window - 1) if m.sliding_window else -1
-                    if m.sliding_window:
-                        bases = [p - wb for p, wb in zip(seq_lens, window_begs)]
-                        ring_depth = getattr(cache, "kv_state_size", None)
-                    else:
-                        bases = list(seq_lens)
-                        ring_depth = None
-                    kc, _ = cache.get_kv_state(m.layer_idx, 1, 0, 1)
-                    kc = kc[dev] if isinstance(kc, list) else kc
-                    rkey = (dev, m.num_attention_heads, m.num_key_value_heads,
-                            m.head_dim, m.scaling, wl, B)
-                    row_kvs = [base + 1 for base in bases]
-                    if ring_depth:
-                        row_kvs = [min(l, ring_depth) for l in row_kvs]
-                    if rkey not in seen and all(l >= 1 for l in row_kvs):
-                        seen.add(rkey)
-                        if ctx.fi_decode_plan(rkey, row_kvs, kc, row_map):
+                dev = m.device_idx
+                # Quantized-primary layers (every unified-pool layer included) are
+                # served by the graph-safe quantized kernel, not FI wrappers -- nothing
+                # to plan here (mirrors the sharded skip above).
+                if hasattr(cache, "get_kv_i8") and cache.get_kv_i8(m.layer_idx)[0] is not None:
+                    continue
+                wl = (m.sliding_window - 1) if m.sliding_window else -1
+                if m.sliding_window:
+                    bases = [p - wb for p, wb in zip(seq_lens, window_begs)]
+                    ring_depth = getattr(cache, "kv_state_size", None)
+                else:
+                    bases = list(seq_lens)
+                    ring_depth = None
+                kc, _ = cache.get_kv_state(m.layer_idx, 1, 0, 1)
+                # Rank-local caches (_RankCacheView / Paged) return a ONE-element list;
+                # ExLlamaV2Cache_TP returns a per-device list indexed by dev. The old
+                # kc[dev] indexed past the one-element list on workers (IndexError).
+                if isinstance(kc, list):
+                    kc = kc[0] if len(kc) == 1 else kc[dev]
+                if kc is None:
+                    continue
+                _softcap = cfg.attn_logit_softcapping or None
+                _paged = getattr(cache, "paged", False)
+                if _paged:
+                    _pt_host = cache.pt_swa if m.sliding_window else cache.pt_full
+                    _npages = cache.num_pages_swa if m.sliding_window else cache.num_pages_full
+                    _pt_batch = [_pt_host[r] for r in row_map]
+                else:
+                    _npages = None
+                    _pt_batch = None
+                base_key = (dev, m.num_attention_heads, m.num_key_value_heads,
+                            m.head_dim, m.scaling, wl)
+                if q_len > 1 and m.sliding_window:
+                    rows_key = base_key + (q_len, B)
+                    if rows_key not in seen:
+                        seen.add(rows_key)
+                        kv_lens, rows = [], []
+                        for bi, base in enumerate(bases):
+                            for i in range(q_len):
+                                kl = base + i + 1
+                                kv_lens.append(min(kl, ring_depth) if ring_depth else kl)
+                                rows.append(row_map[bi])
+                        if ctx.fi_decode_rows_plan(rows_key, kv_lens, rows, kc,
+                                                   page_tables=[_pt_host[r] for r in rows]
+                                                   if _paged else None,
+                                                   paged_npages=_npages, softcap=_softcap):
                             planned = True
+                    continue
+                if q_len > 1:
+                    pf_key = base_key + (q_len, B)
+                    if pf_key not in seen:
+                        seen.add(pf_key)
+                        if ctx.fi_prefill_plan(pf_key, [base + q_len for base in bases], kc,
+                                               row_map, page_tables=_pt_batch,
+                                               paged_npages=_npages, softcap=_softcap):
+                            planned = True
+                    continue
+                rkey = base_key + (B,)
+                row_kvs = [base + 1 for base in bases]
+                if ring_depth:
+                    row_kvs = [min(l, ring_depth) for l in row_kvs]
+                if rkey not in seen and all(l >= 1 for l in row_kvs):
+                    seen.add(rkey)
+                    if ctx.fi_decode_plan(rkey, row_kvs, kc, row_map,
+                                          page_tables=_pt_batch, paged_npages=_npages,
+                                          softcap=_softcap):
+                        planned = True
                 continue
             # SWA layers keep K/V in a ring: row i's valid length is ring-relative
             # (seq_len - window_beg + i + 1), clamped to the ring depth. Full layers use

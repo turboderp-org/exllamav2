@@ -3223,8 +3223,20 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # layer instead writes K/V at a DEVICE position and reads the per-step-refreshed
         # FlashInfer paged decode plan (full heads), exactly like the sharded TP decode.
         _repl_gd = kwargs.get("_repl_graph_decode", False)
+        # Replicated attention (tp_kv_replicate / nkv<world) over the unified paged
+        # pool: get_kv_state returns per-device lists / quantized arenas, not the
+        # contiguous fp16 tensor the narrow path below assumes. Write K/V into the
+        # arena via the slot page table and attend the logical prefix with FULL heads
+        # (INT8 quantized kernel or FlashInfer paged wrappers, softcap-aware), like the
+        # sharded TP path but without collectives. Covers eager prefill/decode + graph.
+        _repl_paged = (getattr(self, "_tp_replicated", False) and cache is not None
+                       and getattr(cache, "paged", False))
 
-        if cache is not None:
+        if _repl_paged:
+            attn_output = self._repl_paged_attn(
+                query_states, key_states, value_states, cache, attn_params,
+                batch_size, q_len, cfg)
+        elif cache is not None:
 
             batch_keys, batch_values = cache.get_kv_state(self.layer_idx, batch_size, 0, past_len)
 
@@ -3265,7 +3277,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 key_states = batch_keys.narrow(1, 0, _rel + q_len).narrow(0, 0, batch_size)
                 value_states = batch_values.narrow(1, 0, _rel + q_len).narrow(0, 0, batch_size)
 
-        if not _repl_gd:
+        if not _repl_gd and not _repl_paged:
             use_flash_attn = has_flash_attn and not cfg.no_flash_attn
             use_xformers = has_xformers and not cfg.no_xformers
             # `_attn_flash` serves FlashInfer too, so it is usable without flash-attn.
@@ -3379,6 +3391,83 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             )
             outs.append(ob)
         return torch.cat(outs, dim = 0)
+
+    def _repl_paged_attn(self, q, k, v, cache, attn_params, batch_size, q_len, cfg):
+        """Replicated attention (FULL heads, no collectives) over the unified paged
+        pool. Each rank holds the whole KV head set for a tp_kv_replicate layer, so
+        this is the sharded TP paged attention with a single full-head slice. Eager
+        reuses _attn_tp_eager_paged (arena write + logical-prefix attention, INT8 /
+        fp16 / SWA / softcap). Graph mode writes K/V at a DEVICE position and runs the
+        graph-safe full-head attention (INT8 kernel / FlashInfer paged wrappers)."""
+        ctx = self.model.tp_context
+        if ctx.graph_mode:
+            return self._repl_paged_graph(q, k, v, cache, attn_params, batch_size, q_len, cfg)
+        return self._attn_tp_eager_paged(q, k, v, cache, self.device_idx, batch_size, q_len,
+                                         attn_params, cfg)
+
+    def _repl_paged_graph(self, q, k, v, cache, attn_params, batch_size, q_len, cfg):
+        """Graph-safe replicated paged attention (full heads). Mirrors the sharded TP
+        graph KV-write + attention (forward_tp_old) for a single full-head slice:
+        device-side write position, INT8 quantized primary or fp16 paged arena, and
+        the per-step-refreshed FlashInfer plan (softcap-aware) / INT8 kernel."""
+        ctx = self.model.tp_context
+        dev = self.device_idx
+        i = self.layer_idx
+        swa = self.sliding_window
+        nq = self.num_attention_heads
+        nkv = self.num_key_value_heads
+        hd = self.head_dim
+        group = cache.group_of(i)
+        pt = ctx.pt_tp[group][dev]
+        pts = pt.shape[1]
+        msl = cache._arena_depth(group)
+        _wp = (ctx.ring_pos_tp.get(dev, ctx.ring_pos) if swa
+               else ctx.pos_tp.get(dev, ctx.pos))
+        i8pair = cache.kv_i8.get(i)
+
+        # The unified paged pool keeps EVERY layer (fp16 SWA rings included) in a
+        # kv_i8 arena tuple, so the graph path mirrors the sharded TP graph decode:
+        # quantize the new rows straight into the arena (kvq_quant_new handles fp16
+        # 16-bit sides with None scales too) and read the packed primary with the
+        # graph-safe quantized kernel -- no FlashInfer plan / fp16 gather needed.
+        if i8pair is not None:
+            kq, vq, ks, vs = i8pair
+            kvq_quant_new(k, v, kq, vq, ks, vs, _wp, batch_size, q_len, nkv, hd, None,
+                          page_table=pt, pt_stride=pts, max_seq_len=msl)
+            # Per-row kv_len = write_pos + q_len, in a PERSISTENT device buffer (a
+            # temporary would be freed after capture and its address recycled ->
+            # baked-pointer aliasing on replay, BUG-121 pattern).
+            if torch.is_tensor(_wp):
+                _src = (_wp[:batch_size] if _wp.numel() >= batch_size
+                        else _wp.expand(batch_size))
+            else:
+                _src = torch.full((batch_size,), int(_wp), dtype=torch.int32, device=dev)
+            _kvl_bufs = ctx.__dict__.setdefault("_int8_kvl", {})
+            _kvl = _kvl_bufs.get((dev, i, batch_size, q_len))
+            if _kvl is None:
+                _kvl = torch.zeros(batch_size, dtype=torch.int32, device=dev)
+                _kvl_bufs[(dev, i, batch_size, q_len)] = _kvl
+            torch.add(_src, q_len, out=_kvl)
+            _rm = ctx.row_map_tp.get(dev, ctx.row_map)
+            if q_len == 1:
+                return self._attn_int8_decode(q, dev, batch_size, _kvl, i8pair, _rm,
+                                              window=swa or 0, page_table=pt, pt_stride=pts,
+                                              max_seq_len=msl)
+            return self._attn_int8_verify(q, dev, batch_size, q_len, _kvl, i8pair, _rm,
+                                          window=swa or 0, page_table=pt, pt_stride=pts,
+                                          max_seq_len=msl)
+
+        # fp16 row-linear arena (non-pool rank cache): FlashInfer paged wrappers
+        # planned per step outside the graph (model._fi_tp_graph_plan_batch).
+        kq, vq = cache.key_states[i], cache.value_states[i]
+        kv_write_paged(k, v, kq, vq, _wp, pt, pts, batch_size, q_len, nkv, hd, msl)
+        wl = (swa - 1) if swa else -1
+        base_key = (dev, nq, nkv, hd, self.scaling, wl)
+        if q_len == 1:
+            return ctx.fi_decode_run(base_key + (batch_size,), q, kq, vq)
+        if swa:
+            return ctx.fi_decode_rows_run(base_key + (q_len, batch_size), q, kq, vq)
+        return ctx.fi_prefill_run(base_key + (q_len, batch_size), q, kq, vq)
 
     def _attn_tp_eager_paged(self, q, k, v, cache, dev, batch_size, q_len,
                              attn_params, cfg):
