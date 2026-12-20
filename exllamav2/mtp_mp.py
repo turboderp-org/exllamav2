@@ -1029,6 +1029,13 @@ class MTPMPBatchDriver:
                 budget = ExLlamaV2ReasoningBudget(tokenizer, settings)
                 if not budget.enabled:
                     budget = None
+                elif bonus is not None:
+                    # The bonus is the row's FIRST emitted token; the accept-walk
+                    # observer only sees tokens from round 1 onward. Feed it now so
+                    # a multi-token reasoning opener (Muse " to=self<|message|>")
+                    # whose first piece lands here is still detected -- otherwise
+                    # in_reasoning never arms and the thought phase runs unbounded.
+                    budget.observe(bonus)
         self.rows[r] = {
             "tokens": tokens,
             "pending": [bonus],
