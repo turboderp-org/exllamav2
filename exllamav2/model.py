@@ -2114,8 +2114,15 @@ class ExLlamaV2:
                 # boundary, rebuilding every shape each time. Other shapes keep their
                 # own envelopes, wrappers and P2P arena regions; only the violating
                 # shape's launch is capture-baked at the wrong kv.
+                if os.environ.get("EXL2_GRAPHSTEP_DBG", "0") == "1":
+                    print(f"[graphstep] RECAPTURE B={batch_size} ql={seq_len} "
+                          f"kv={_kv} cap_kv={_cap_kv} state={state_mode}", flush=True)
                 self._tp_graph_invalidate_shape(batch_size, seq_len)
                 runner = None
+        if os.environ.get("EXL2_GRAPHSTEP_DBG", "0") == "1" and seq_len <= 32:
+            print(f"[graphstep] B={batch_size} ql={seq_len} past={past_len} "
+                  f"wb={getattr(cache, 'window_beg', 0)} rmap={_rmap} "
+                  f"state={state_mode} capture={runner is None}", flush=True)
 
         def stage_inputs(input_buf):
             # Write every dynamic input on dev0's TP stream, ordered before the graph launch.
@@ -2409,6 +2416,17 @@ class ExLlamaV2:
                     # Replay while dev0's stream is still current: CUDAGraph.replay() launches on
                     # the torch current stream, and the graph's nodes were captured on this one.
                     runner.replay()
+                    if os.environ.get("EXL2_GRAPHSTEP_DBG", "0") == "1" and seq_len <= 32:
+                        _kvl_bufs = getattr(ctx, "_int8_kvl", {})
+                        _ts = [v[0] for (d, i, b, q), v in _kvl_bufs.items()
+                               if b == batch_size and q == seq_len]
+                        if _ts:
+                            _vv = torch.stack(_ts).tolist()
+                            print(f"[graphstep] post-replay kvl min={min(_vv)} "
+                                  f"max={max(_vv)} n={len(_ts)} "
+                                  f"pos0={int(ctx.pos_tp[ctx.device][0])} "
+                                  f"ring0={int(ctx.ring_pos_tp[ctx.device][0])}",
+                                  flush=True)
                     # BUG 117: pinpoint whether a long-context graph replay is the one-shot
                     # writer that sprays the FI metadata buffers (guard syncs the device).
                     self.tp_context._fi_guard(f"post-replay{runner.key}", _max_past + seq_len, seq_len)

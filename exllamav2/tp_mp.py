@@ -177,7 +177,7 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 _cd.crumb("cmd:" + cmd, "args0=%s" % (str(_a[0])[:48] if _a else "",))
             if cmd == "forward":
                 # args: (input_ids, past_len, seq_len, batch_size, last_id_only,
-                #        graph_verify, return_row_states[, return_row_aux])
+                #        graph_verify, return_row_states[, return_row_aux[, row]])
                 with torch.cuda.stream(_compute_stream(ctx["device"])):
                     result = _worker_forward(ctx, *args)
                 conn.send(("ok", result))
@@ -2008,7 +2008,8 @@ class _MMEmbeddingRef:
 
 
 def _worker_forward(ctx, input_ids, past_len, seq_len, batch_size, last_id_only,
-                    graph_verify = False, return_row_states = False, return_row_aux = False):
+                    graph_verify = False, return_row_states = False, return_row_aux = False,
+                    row = None):
     """
     Run this rank's share of one forward pass.
 
@@ -2048,20 +2049,42 @@ def _worker_forward(ctx, input_ids, past_len, seq_len, batch_size, last_id_only,
     if input_ids.device.index != dev:
         input_ids = input_ids.to(dev)
 
+    # Multi-row paged cache: a scalar forward for job row r must scope the slot
+    # bookkeeping to that row. The bare cache resolves the page tables / SWA ring
+    # prep / eager row map to slot 0, so a per-row verify on row r > 0 would attend
+    # to (and write over) slot 0's KV -- garbage from the first decode round. Set
+    # the same _row marker the row views carry (every paged path already honors it)
+    # while keeping the FULL cache identity, so the per-shape verify graph stays
+    # shared across rows (a row-view identity would drop/recapture it on every row
+    # switch -- TPGraphManager keys runners by shape, not cache).
+    _scoped_row = None
+    if row is not None and cache is not None and getattr(cache, "paged", False) \
+            and getattr(cache, "batch_size", 1) > 1:
+        _scoped_row = row
+        cache._row = row
+        cache.window_beg = cache.window_begs[row]
+
     # The scalar forward position is past_len. The paged cache derives forward_chunk
     # past_len from the GLOBAL current_seq_len, which mtp_set_seq_len_row leaves stale
     # (it only sets seq_lens[row]). Without this the DFlash per-row verify graph stages
     # position 0 and writes the bonus/draft KV over the prompt (frontier KV never written).
     if cache is not None:
         cache.current_seq_len = past_len
-    r = model.forward(
-        input_ids,
-        cache = cache,
-        last_id_only = last_id_only,
-        graph_verify = graph_verify,
-        return_row_states = return_row_states,
-        return_row_aux = return_row_aux,
-    )
+    try:
+        r = model.forward(
+            input_ids,
+            cache = cache,
+            last_id_only = last_id_only,
+            graph_verify = graph_verify,
+            return_row_states = return_row_states,
+            return_row_aux = return_row_aux,
+        )
+    finally:
+        if _scoped_row is not None:
+            # The ring prep may have shifted this slot's window; persist it and drop
+            # the marker so later batched steps never see a stale _row override.
+            cache.window_begs[_scoped_row] = cache.window_beg
+            del cache._row
     if r is None:
         return None
     if return_row_aux:
@@ -4210,7 +4233,8 @@ class TPProcessGroup:
 
     @_fanout_drain
     def forward(self, input_ids, past_len, seq_len, batch_size, last_id_only,
-                graph_verify = False, return_row_states = False, return_row_aux = False):
+                graph_verify = False, return_row_states = False, return_row_aux = False,
+                row = None):
         """
         Fan out the step, then run the master's own share.
 
@@ -4226,16 +4250,20 @@ class TPProcessGroup:
         master produces a value (workers return None), so no CUDA tensor crosses a pipe.
         The states are the verify graph's static buffer -- consume them before the next
         replay (the driver copies them to CPU immediately).
+
+        ``row`` (multi-row paged cache): the physical cache slot this scalar step belongs
+        to. Scopes the page tables / SWA ring prep to that slot for the duration of the
+        forward (None = legacy single-sequence behaviour, byte-unchanged).
         """
         for device, w in sorted(self.workers.items()):
             w.send("forward", (input_ids, past_len, seq_len, batch_size, last_id_only,
-                               graph_verify, return_row_states, return_row_aux))
+                               graph_verify, return_row_states, return_row_aux, row))
 
         # Master's own share, overlapped with the workers.
         with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
             logits = _worker_forward(self.master_ctx, input_ids, past_len, seq_len,
                                      batch_size, last_id_only, graph_verify, return_row_states,
-                                     return_row_aux)
+                                     return_row_aux, row)
 
         # Collect the workers' replies so their errors surface here rather than as a hang.
         worker_out = [w.recv() for _, w in sorted(self.workers.items())]

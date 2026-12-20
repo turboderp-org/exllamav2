@@ -1056,7 +1056,12 @@ class MTPMPBatchDriver:
             _bt = tokenizer.decode(torch.tensor([[bonus]], dtype=torch.long),
                                    decode_special_tokens=True)[0] if tokenizer else "?"
             print(f"[think-dbg] row {r} n_prompt={n_prompt} seq_len={_sl} "
-                  f"first_bonus={bonus} {_bt!r} heal={self.heal}", flush=True)
+                  f"first_bonus={bonus} {_bt!r} heal={self.heal} "
+                  f"budget={budget is not None} "
+                  f"enabled={budget.enabled if budget else None} "
+                  f"end_tag={budget.end_tag!r} "
+                  f"in_reasoning={budget.in_reasoning if budget else None}",
+                  flush=True)
 
     def finish_row(self, r: int):
         self.rows.pop(r, None)
@@ -1458,7 +1463,8 @@ class MTPMPBatchDriver:
             _vl, _va = [], []
             for bi, r in enumerate(rows):
                 vl_b, va_b = pg.forward(vids[bi:bi + 1].cpu(), pos[bi], W + 1, 1,
-                                        False, graph_verify=True, return_row_aux=True)
+                                        False, graph_verify=True, return_row_aux=True,
+                                        row=r)
                 _vl.append(vl_b.float().cpu())
                 _va.append(va_b)
             vlogits = torch.cat(_vl, dim=0)                    # (B, W+1, vocab)
@@ -1800,17 +1806,34 @@ class MTPMPBatchDriver:
             if _b is not None and _b.enabled and not _b.spent and not _b.forcing:
                 _emit = d[:m_acc] + [bonus_id]
                 _cut = len(_emit)
+                _was_in = _b.in_reasoning
                 # NB: do NOT name these _t/_i -- _t is the round's accept timer.
                 for _oi, _ot in enumerate(_emit):
                     _b.observe(_ot)
                     if _b.forcing:
                         _cut = _oi
                         break
+                if os.environ.get("EXL2_BATCH_THINK_DBG", "0") == "1":
+                    if _b.in_reasoning and not _was_in:
+                        print(f"[think-dbg] row {r} budget ARMED at round "
+                              f"{self.mtp_rounds}", flush=True)
+                    if _b.forcing:
+                        print(f"[think-dbg] row {r} budget FORCING at count "
+                              f"{_b.count} round {self.mtp_rounds} "
+                              f"force_ids={len(_b.force_ids)}", flush=True)
                 if _cut < len(_emit):
                     m_acc, bonus_id, last_state = self._budget_truncate(
                         row, bi, d, m_acc, _cut, vstates,
                         filter_map.get(r) if filter_map else None)
                     row["forcing"] = True
+            if os.environ.get("EXL2_BATCH_THINK_DBG", "0") == "1" \
+                    and self.mtp_rounds % 50 == 0 and row.get("budget") is not None:
+                _bb = row["budget"]
+                print(f"[think-dbg] row {r} round {self.mtp_rounds} "
+                      f"enabled={_bb.enabled} in={_bb.in_reasoning} count={_bb.count} "
+                      f"spent={_bb.spent} forcing={_bb.forcing} "
+                      f"start={_bb.start_tag!r} end={_bb.end_tag!r} "
+                      f"tail={len(_bb.tail)}", flush=True)
 
             rewind = p + m_acc + 1
             new_lens[r] = rewind
