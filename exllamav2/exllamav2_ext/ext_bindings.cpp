@@ -90,6 +90,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("p2p_ipc_handle", &p2p_ipc_handle, "p2p_ipc_handle");
     m.def("p2p_ipc_open", &p2p_ipc_open, "p2p_ipc_open");
     m.def("p2p_wrap_ptr", &p2p_wrap_ptr, "p2p_wrap_ptr");
+    m.def("p2p_alloc_arena", &p2p_alloc_arena, "p2p_alloc_arena");
     m.def("p2p_allgather", &p2p_allgather, "p2p_allgather");
     m.def("p2p_barrier", &p2p_barrier, "p2p_barrier");
     m.def("p2p_ag_norm_res", &p2p_ag_norm_res, "p2p_ag_norm_res");

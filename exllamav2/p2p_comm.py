@@ -529,7 +529,14 @@ class P2PComm:
         new_size = (new_size + (1 << 21) - 1) & ~((1 << 21) - 1)
         ok = True
         try:
-            t = torch.empty(new_size, dtype=torch.uint8, device=self.rank)
+            # Raw cudaMalloc base pointer (NOT torch.empty): the large arena is
+            # allocated lazily during prefill, after the DFlash drafter has
+            # fragmented the caching allocator. A torch.empty arena can be
+            # sub-allocated inside a segment, so its data_ptr is not a cudaMalloc
+            # base -> cudaIpcGetMemHandle fails on the drafter-bearing rank only,
+            # making the grow/fallback rank-asymmetric and corrupting the gather
+            # (Muse-Glimmer BUG #4: long-prefill garble with the drafter loaded).
+            t = ext_c.p2p_alloc_arena(new_size, self._large_flag)
         except Exception:
             ok = False
             t = None

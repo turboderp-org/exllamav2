@@ -13,6 +13,15 @@ pybind11::bytes p2p_ipc_handle(torch::Tensor arena);
 int64_t p2p_ipc_open(const std::string& handle);
 torch::Tensor p2p_wrap_ptr(int64_t ptr, std::vector<int64_t> shape, torch::Tensor exemplar);
 
+// Allocate an IPC-exportable arena via raw cudaMalloc (NOT the torch caching
+// allocator). cudaIpcGetMemHandle requires the exact cudaMalloc base pointer; a
+// torch.empty arena allocated late (e.g. the bulk-P2P large arena during prefill,
+// after the DFlash drafter has fragmented the pool) can be sub-allocated inside a
+// caching-allocator segment, so its data_ptr is not a base pointer and IPC export
+// fails or maps the wrong region. Raw cudaMalloc guarantees a base pointer; the
+// returned uint8 tensor owns the memory (cudaFree on destruction).
+torch::Tensor p2p_alloc_arena(int64_t nbytes, torch::Tensor exemplar);
+
 void p2p_allgather
 (
     int64_t arena_ptr,

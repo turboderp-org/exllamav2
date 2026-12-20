@@ -88,6 +88,26 @@ torch::Tensor p2p_wrap_ptr(int64_t ptr, std::vector<int64_t> shape, torch::Tenso
 #endif
 }
 
+torch::Tensor p2p_alloc_arena(int64_t nbytes, torch::Tensor exemplar)
+{
+#ifdef _WIN32
+    TORCH_CHECK(false, "p2p_alloc_arena: CUDA IPC P2P is Linux-only");
+    return {};
+#else
+    auto dev = exemplar.device();
+    const c10::cuda::CUDAGuard guard(dev);
+    void* ptr = nullptr;
+    cudaError_t e = cudaMalloc(&ptr, (size_t)nbytes);
+    TORCH_CHECK(e == cudaSuccess, "p2p_alloc_arena cudaMalloc failed: ", cudaGetErrorString(e));
+    auto storage = c10::Storage(c10::Storage::use_byte_size_t(), nbytes,
+                                at::DataPtr(ptr, ptr, [](void* p){ cudaFree(p); }, dev),
+                                /*allocator=*/nullptr, /*resizable=*/false);
+    auto t = at::empty({0}, torch::TensorOptions().device(dev).dtype(torch::kUInt8));
+    t.set_(storage, /*storage_offset=*/0, {nbytes}, /*strides=*/{});
+    return t;
+#endif
+}
+
 void p2p_allgather
 (
     int64_t arena_ptr,
