@@ -695,11 +695,12 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         else:
             # BUG 66: C++ takes Sequence[int]; a rank-local worker has a scalar handle.
             _handles = self.q_handle if isinstance(self.q_handle, (list, tuple)) else [self.q_handle]
+            _force_cuda = force_cuda or os.environ.get("EXL2_FORCE_CUDA_GEMM", "0") == "1"
             ext_c.gemm_half_q_half_tp(
                 hidden_states,
                 _handles,
                 outputs,
-                force_cuda,
+                _force_cuda,
                 ctx.ext_tp_context,
                 -1,
                 kwargs.get("pre_transformed", False)
