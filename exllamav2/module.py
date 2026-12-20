@@ -145,11 +145,32 @@ class ExLlamaV2Module:
                     tensor = tensors["weight"].half()
                     # if self.model.config.arch.orig_weights_transposed:
                     #     tensor = tensor.T
+                    tensor = self._maybe_fuse_gate(tensor, cpu = cpu)
                     return nn.Parameter(tensor, requires_grad = False)
 
             # No weights found for key
 
         return None
+
+
+    def _maybe_fuse_gate(self, tensor: torch.Tensor, cpu: bool = False) -> torch.Tensor:
+        """
+        Muse-Glimmer: interleave the separate ``self_attn.gate_proj`` weight into q_proj so
+        the output gate rides the Qwen3.5 fused-gate path. q_proj is (nq*hd, H); gate_proj is
+        (nq*hd, H). The fused layout is per-head [q(hd), gate(hd)] rows, matching the
+        ``view(rows, nq, 2*hd)`` peel in attn.py. Only the fp16/BF16 load path needs this --
+        the EXL2.5 converter quantizes the already-fused weight, so quantized checkpoints
+        carry the fused q_proj directly.
+        """
+        gk = getattr(self, "_gate_fuse_key", None)
+        if gk is None or gk + ".weight" not in self.model.config.tensor_file_map:
+            return tensor
+        gate = self.load_multi(gk, ["weight"], cpu = cpu)["weight"].half()
+        nq, hd = self._gate_fuse_heads, self._gate_fuse_hd
+        q = tensor.view(nq, hd, -1)
+        g = gate.view(nq, hd, -1)
+        fused = torch.stack((q, g), dim = 1).reshape(nq * 2 * hd, -1)
+        return fused.contiguous()
 
 
     def load_weight_fused(
@@ -236,6 +257,10 @@ class ExLlamaV2Module:
 
                 elif key + ".weight" in self.model.config.tensor_file_map:
                     self.footprint = self.load_multi(key, ["weight", "bias"], measure = True)
+                    # Muse-Glimmer: the fused gate_proj rides inside q_proj's footprint.
+                    gk = getattr(self, "_gate_fuse_key", None)
+                    if gk is not None and gk + ".weight" in self.model.config.tensor_file_map:
+                        self.footprint += self.load_multi(gk, ["weight"], measure = True)
 
                 if self.footprint != -1: break
 

@@ -37,6 +37,18 @@ class ExLlamaV2RMSNorm(ExLlamaV2Module):
         self.bias = None
         self.variance_epsilon = 1e-6
 
+        # Per-module overrides (Muse-Glimmer): the post-attention / post-FF norms use a
+        # tighter eps than config.norm_eps, and the final model norm is plain (x*w) while the
+        # per-layer norms are centered (1+w). None means "use the architecture default".
+        self._eps_override = None
+        self._bias_override = None
+
+
+    def _effective_bias(self):
+        if self._bias_override is not None:
+            return self._bias_override
+        return self.archparams.norm_constant_bias
+
 
     @torch.inference_mode
     def load(self, device_context = True):
@@ -54,11 +66,13 @@ class ExLlamaV2RMSNorm(ExLlamaV2Module):
         assert self.bias is None, "RMSNorm does not support bias"
         # or isinstance(self.bias, nn.Parameter)
 
-        self.variance_epsilon = self.model.config.norm_eps
+        self.variance_epsilon = self._eps_override if self._eps_override is not None \
+            else self.model.config.norm_eps
 
         # Gemma adds 1 to the norm tensor for some reason
-        if self.archparams.norm_constant_bias != 0:
-            self.weight += self.archparams.norm_constant_bias
+        _bias = self._effective_bias()
+        if _bias != 0:
+            self.weight += _bias
 
 
     def unload(self):
@@ -81,8 +95,9 @@ class ExLlamaV2RMSNorm(ExLlamaV2Module):
     def get_weight(self) -> torch.Tensor:
 
         # Make sure to return the original weight tensor for Gemma
-        if self.archparams.norm_constant_bias != 0:
-            return self.weight.data - self.archparams.norm_constant_bias
+        _bias = self._effective_bias()
+        if _bias != 0:
+            return self.weight.data - _bias
 
         return self.weight.data
 

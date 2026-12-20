@@ -214,6 +214,9 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             elif ap.norm == "rmsnorm":
                 self.pre_layernorm = ExLlamaV2RMSNorm(model, key + km["norm_1"], archparams)
                 self.post_layernorm = ExLlamaV2RMSNorm(model, key + km["norm_1_post"], archparams) if km["norm_1_post"] else None
+                # Muse-Glimmer: post_attention_layernorm uses post_norm_eps (1e-8).
+                if self.post_layernorm is not None and getattr(ap, "post_norm_eps", None) is not None:
+                    self.post_layernorm._eps_override = ap.post_norm_eps
         else:
             self.pre_layernorm = None
             self.post_layernorm = None
@@ -235,11 +238,20 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         self.o_proj = ExLlamaV2Linear(model, key + km["attn_o"], self.num_attention_heads * self.head_dim, hidden_size, ap.attention_bias_o, prescale = cfg.scale_depth)
 
         if cfg.use_qk_norm and not ap.is_vision:
-            self.q_norm = ExLlamaV2HeadNorm(model, key + ".self_attn.q_norm", self.num_attention_heads, self.head_dim)
-            self.k_norm = ExLlamaV2HeadNorm(model, key + ".self_attn.k_norm", self.num_key_value_heads, self.head_dim)
+            # Muse-Glimmer: scaleless q/k norm (no weight tensor in the checkpoint).
+            _qk_unweighted = bool(getattr(ap, "qk_norm_unweighted", False))
+            self.q_norm = ExLlamaV2HeadNorm(model, key + ".self_attn.q_norm", self.num_attention_heads, self.head_dim, unweighted = _qk_unweighted)
+            self.k_norm = ExLlamaV2HeadNorm(model, key + ".self_attn.k_norm", self.num_key_value_heads, self.head_dim, unweighted = _qk_unweighted)
         else:
             self.q_norm = None
             self.k_norm = None
+
+        # Muse-Glimmer: fuse the separate self_attn.gate_proj into q_proj at load time
+        # (per-head interleaved [q(hd), gate(hd)] rows) so the attn_output_gate path applies.
+        if getattr(ap, "attn_gate_fuse", False):
+            self.q_proj._gate_fuse_key = key + ".self_attn.gate_proj"
+            self.q_proj._gate_fuse_heads = self.num_attention_heads
+            self.q_proj._gate_fuse_hd = self.head_dim
 
         # Unweighted RMSNorm on V (Gemma-4). No weight tensor; normalizes only. PLAN.md §2.4.
         if self.has_v_norm:
@@ -281,6 +293,10 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             self.scaling = cfg.query_pre_attn_scalar ** (-0.5)
         else:
             self.scaling = 1 / math.sqrt(self.head_dim)
+
+        # Muse-Glimmer: query_states *= qk_scale_factor after the scaleless q_norm. RoPE
+        # preserves the query norm, so folding the factor into the logit scale is equivalent.
+        self.scaling *= getattr(self.archparams, "qk_scale_factor", 1.0)
 
         self.sliding_window = sliding_window
 

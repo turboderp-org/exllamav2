@@ -31,17 +31,27 @@ static inline int exl25_tc_gate()
     return exl25_tc_state;
 }
 
-// kn=256 TC kernels need >48KB dynamic smem (sm86 opt-in). Set once per kernel at
-// first dispatch -- load-time warmup is eager, so the attribute is in place before
-// any graph capture; the call itself is host-side immediate (not a stream op).
+// kn=256 TC kernels need >48KB dynamic smem (sm86 opt-in). Set once per (device, kernel)
+// at first dispatch -- load-time warmup is eager, so the attribute is in place before any
+// graph capture; the call itself is host-side immediate (not a stream op).
+//
+// cudaFuncSetAttribute is PER-DEVICE: the "already set" cache MUST be keyed by device as
+// well as kernel pointer. Under multi-GPU quantization (convert.py -d 0,1,2,3) a worker on
+// device N must set the attribute on device N even if another device already set it for the
+// same kernel; keying by kernel pointer alone skips the call on device N and the >48KB
+// dyn-smem launch then fails there with cudaErrorInvalidValue (Muse-Glimmer 6bpw quant:
+// attention passed on the device that set it, MLP down_proj crashed on a different device).
 static bool exl25_tc_ensure_smem(fp_exl25_gemm_kernel kernel, int bytes)
 {
     if (bytes <= 48 * 1024) return true;
     static std::mutex mu;
-    static std::unordered_set<const void*> done;
+    static std::unordered_map<int, std::unordered_set<const void*>> done;
     std::lock_guard<std::mutex> lock(mu);
+    int dev = 0;
+    cudaGetDevice(&dev);
     const void* kptr = (const void*) kernel;
-    if (done.count(kptr)) return true;
+    auto& s = done[dev];
+    if (s.count(kptr)) return true;
     cudaError_t err = cudaFuncSetAttribute(kptr, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (err != cudaSuccess)
     {
@@ -49,7 +59,7 @@ static bool exl25_tc_ensure_smem(fp_exl25_gemm_kernel kernel, int bytes)
                 bytes, cudaGetErrorString(err));
         return false;
     }
-    done.insert(kptr);
+    s.insert(kptr);
     return true;
 }
 

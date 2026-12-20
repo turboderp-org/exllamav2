@@ -453,6 +453,15 @@ class ExLlamaV2Config:
         self.query_pre_attn_scalar = read(read_config, float, ["query_pre_attn_scalar"], None, opt_subkey = "text_config")
         self.attention_multiplier = read(read_config, float, ["attention_multiplier"], None, opt_subkey = "text_config")
 
+        # Muse-Glimmer: query scale factor (applied after the scaleless q_norm) and the logit
+        # output multiplier (applied before final softcap). Both default to the arch value
+        # (1.0) for every other architecture.
+        self.qk_scale_factor = read(read_config, float, ["qk_scale_factor"],
+                                    getattr(self.arch.lm, "qk_scale_factor", 1.0), opt_subkey = "text_config")
+        self.arch.lm.qk_scale_factor = self.qk_scale_factor
+        self.output_multiplier = read(read_config, float, ["output_multiplier"],
+                                      getattr(self.arch.lm, "output_multiplier", 1.0), opt_subkey = "text_config")
+
         # Per-layer attention geometry (Gemma-4). PLAN.md §2.1 step 3.
         #
         # For every other architecture these default to the uniform values already read above,
@@ -541,6 +550,14 @@ class ExLlamaV2Config:
             10000.0,
             opt_subkey = "text_config",
         )
+
+        # Muse-Glimmer: full-attention layers are NoPE (layer_rope_theta == 0). The global
+        # rope table is built as proportional with factor 0 -> zero frequencies -> sin=0 /
+        # cos=1 identity, so the full layers rotate nothing while sliding layers use the alt
+        # table (sliding_rope_theta). global_head_dim stays == head_dim (uniform geometry).
+        if getattr(self.arch.lm, "nope_global", False):
+            self.rope_type_global = "proportional"
+            self.rope_partial_rotary_factor_global = 0.0
 
         # SWA KV compression (workstream ③). PLAN.md §4.3 Phase 3F.
         # `sliding_window_overp` gives the ring slack so a prefill chunk never has to shift
@@ -850,7 +867,8 @@ class ExLlamaV2Config:
         self.vision_disabled = False
         if self.arch.arch_string in ("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM",
                                      "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM",
-                                     "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"):
+                                     "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                                     "MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM"):
             if self.vision_model_type is not None:
                 self.vision_disabled = True
                 self.vision_model_type = None

@@ -96,6 +96,9 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             elif ap.norm == "rmsnorm":
                 self.pre_layernorm = ExLlamaV2RMSNorm(model, key + km["norm_2"])
                 self.post_layernorm = ExLlamaV2RMSNorm(model, key + km["norm_2_post"]) if km["norm_2_post"] else None
+                # Muse-Glimmer: post_feedforward_layernorm uses post_norm_eps (1e-8).
+                if self.post_layernorm is not None and getattr(ap, "post_norm_eps", None) is not None:
+                    self.post_layernorm._eps_override = ap.post_norm_eps
         else:
             self.pre_layernorm = None
             self.post_layernorm = None

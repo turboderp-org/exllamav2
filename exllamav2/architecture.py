@@ -227,6 +227,47 @@ class ExLlamaV2ArchParams:
             # o_proj. transformers/models/qwen3_5/modeling_qwen3_5.py Qwen3_5Attention.
             attn_output_gate = False
 
+            # Muse-Glimmer: the output gate is a SEPARATE `self_attn.gate_proj` tensor in the
+            # checkpoint (hidden -> nq*hd), not fused into q_proj. At load time it is interleaved
+            # into q_proj per head ([q(hd), gate(hd)] rows) so the existing attn_output_gate
+            # forward/TP/graph machinery applies unchanged. modeling_muse_glimmer.py
+            # MuseGlimmerTextAttention: attn_output * sigmoid(gate_proj(hidden_states)).
+            attn_gate_fuse = False
+
+            # Muse-Glimmer: q_norm/k_norm are SCALELESS RMSNorm (with_scale=False, no weight
+            # tensor in the checkpoint). Load the per-head norms unweighted (weight=None).
+            # modeling_muse_glimmer.py MuseGlimmerTextQKNorm.
+            qk_norm_unweighted = False
+
+            # Muse-Glimmer: query_states *= qk_scale_factor AFTER the scaleless q_norm, before
+            # RoPE/attention. Folded into the attention logit scale (scaling *= qk_scale_factor),
+            # which is equivalent because RoPE preserves the query norm.
+            # modeling_muse_glimmer.py MuseGlimmerTextAttention `self.qk_scale_factor`.
+            qk_scale_factor = 1.0
+
+            # Muse-Glimmer: weightless RMSNorm applied to the token embeddings after lookup
+            # (eps = rms_norm_eps), instead of Gemma's sqrt(hidden) scaling.
+            # modeling_muse_glimmer.py MuseGlimmerTextNormedEmbedding.embed_norm.
+            embed_rmsnorm = False
+
+            # Muse-Glimmer: logits are multiplied by output_multiplier BEFORE final softcap.
+            # modeling_muse_glimmer.py MuseGlimmerForConditionalGeneration `output_multiplier`.
+            output_multiplier = 1.0
+
+            # Muse-Glimmer: post_attention / post_feedforward norms use a smaller eps than the
+            # input / pre_feedforward norms (post_norm_eps 1e-8 vs rms_norm_eps 1e-5). None means
+            # every norm uses config.norm_eps.
+            post_norm_eps = None
+
+            # Muse-Glimmer: the FINAL model norm is a plain x*w RMSNorm (no +1), while the four
+            # per-layer norms are centered (1+w). None means the final norm uses
+            # norm_constant_bias like every other norm.
+            final_norm_constant_bias = None
+
+            # Muse-Glimmer: full-attention layers are NoPE (layer_rope_theta == 0). Implemented
+            # as proportional RoPE with factor 0 on the global table -> sin=0/cos=1 identity.
+            nope_global = False
+
             # MTP drafter built into the checkpoint (mtp.* tensors), no assistant model.
             builtin_mtp = False
 
@@ -835,6 +876,90 @@ class ExLlamaV2ArchParams:
             # vt_prefix is ever instantiated (PLAN.md §2.9).
             self.vt_prefix = "vision_tower."
             self.mmp_prefix = "multi_modal_projector."
+
+        # Muse-Glimmer (meta-models/Muse-Glimmer-1.5-30B). Text-only port of
+        # MuseGlimmerForConditionalGeneration (transformers.models.muse_glimmer); the vision
+        # tower / adapter / projection tensors are skipped exactly like Gemma-4. The text
+        # tower is a Gemma-style sandwich-norm stack (4 centered RMSNorm per layer, SWA-2048
+        # in a 3:1 sliding:full pattern) with three Muse-specific twists:
+        #   * scaleless per-head Q/K RMSNorm + a qk_scale_factor on the query,
+        #   * a sigmoid output gate from a separate self_attn.gate_proj (fused into q_proj),
+        #   * NoPE on the full-attention layers (layer_rope_theta == 0),
+        # plus a weightless RMSNorm on the embeddings and output_multiplier->softcap logits.
+        # Geometry is uniform (head_dim 128, 32 q / 2 kv heads on every layer), so the only
+        # per-layer divergence is the rope variant and the SWA window.
+
+        if arch_string in ("MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM"):
+            arch_recognized = True
+            self.lm.keys.update({
+                "norm_1": ".input_layernorm",
+                "norm_1_post": ".post_attention_layernorm",
+                "norm_2": ".pre_feedforward_layernorm",
+                "norm_2_post": ".post_feedforward_layernorm",
+                "lm_head": "lm_head",
+            })
+            self.lm.layer_keys += \
+                layer_keys_gemma2_norms + \
+                layer_keys_llama_attn + \
+                layer_keys_llama_mlp
+            self.lm.expect_keys += expect_keys_gemma4
+            self.lm.supports_tp = True
+            self.lm.residual_stream_fp32 = True
+            # Replicated-residual rank-local MP flow (same as Qwen3.5 / Qwen4-Exp). With only
+            # 2 KV heads the attention block runs replicated on EVERY rank (full block local,
+            # no attention collectives; KV cache keeps the full head count). The explicit flag
+            # forces the replicated path in scratch_space_tp / tp_load_rank / cache narrowing
+            # unconditionally, matching Qwen4-Exp (the nkv<devs auto-detection misfires in the
+            # MP sizing pass). The MLP still shards normally.
+            self.lm.tp_no_seqpar = True
+            self.lm.tp_kv_replicate = True
+
+            # Centered (1+w) per-layer norms; plain (x*w) final norm and scaleless q/k norms.
+            self.lm.norm_constant_bias = 1
+            self.lm.headnorm_constant_bias = 0
+            self.lm.final_norm_constant_bias = 0
+            self.lm.default_use_qk_norm = True
+            self.lm.qk_norm_unweighted = True
+            self.lm.headnorm = "rmsnorm"
+
+            # Sigmoid output gate from a separate gate_proj tensor, fused into q_proj at load.
+            self.lm.attn_output_gate = True
+            self.lm.attn_gate_fuse = True
+
+            # Weightless RMSNorm on embeddings; output_multiplier applied before softcap.
+            self.lm.embed_rmsnorm = True
+
+            # SWA-2048, 3 sliding layers then 1 full (sliding_window_pattern 4).
+            self.lm.alternating_swa = True
+            self.lm.default_sliding_window_pattern = 4
+            self.lm.sliding_rope_theta = 500000
+            self.lm.sliding_rope_scale = 1
+
+            # NoPE on the full-attention layers (proportional rope, factor 0 -> identity).
+            self.lm.nope_global = True
+
+            # Post norms use a tighter eps than the input/pre-FF norms.
+            self.lm.post_norm_eps = 1e-8
+
+            # Untied lm_head at the top level; google_keymap remaps $lm_head.weight into
+            # model.language_model.lm_head.weight (same as the Gemma-4 untied finetunes).
+            self.keymap = google_keymap
+            self.compile_fix_keymap = google_keymap
+
+            self.lm_prefix = "model.language_model."
+            self.lm.layers_root = "layers"
+            self.lm.embed_key = "embed_tokens"
+            self.lm.norm_key = "norm"
+
+            # Text-only port: vt_prefix / mmp_prefix stay empty so the converter drops the
+            # model.vision_tower.* / vision_adapter.* / vision_projection.* tensors instead of
+            # copying them through (same effective policy as Gemma-4). config.prepare forces
+            # vision_disabled for this arch. A vision mmproj can be built later from HF source.
+
+            self.lm.requires_bos = True
+            self.lm.default_bos_token_id = 200000
+            self.lm.default_eos_token_id = 200001
+            self.lm.default_pad_token_id = 200018
 
         # Qwen3.5 / Qwen3.8 (Qwen/Qwen3.8-27B). newplan.md P6.
         #

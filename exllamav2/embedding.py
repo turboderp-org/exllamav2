@@ -33,6 +33,16 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
         self.native_vocab_size = None
         self.embedding = None
 
+    def _embed_rmsnorm(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Muse-Glimmer weightless RMSNorm on the embeddings (embed_norm). The embedding
+        # lookup runs on CPU (embed_cpu), so this must be device-agnostic -- a pure-torch
+        # fp32 reduce, matching HF MuseGlimmerTextNormedEmbedding (fp32 variance, cast back).
+        # Once per forward (not a per-layer hot kernel), so torch is appropriate here.
+        dtype = hidden_states.dtype
+        xf = hidden_states.float()
+        inv = torch.rsqrt(xf.pow(2).mean(-1, keepdim = True) + self.model.config.norm_eps)
+        return (xf * inv).to(dtype)
+
 
     def tp_split(self):
 
@@ -228,6 +238,8 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 combined_embeddings = combined_embeddings.float()
             if self.archparams.normalize_embeddings:
                 combined_embeddings *= cfg.hidden_size ** 0.5
+            if getattr(self.archparams, "embed_rmsnorm", False):
+                combined_embeddings = self._embed_rmsnorm(combined_embeddings)
 
             # Extract indexed embeddings and insert in-place
 
@@ -303,6 +315,8 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 hidden_states = hidden_states.float()
             if self.archparams.normalize_embeddings:
                 hidden_states *= cfg.hidden_size ** 0.5
+            if getattr(self.archparams, "embed_rmsnorm", False):
+                hidden_states = self._embed_rmsnorm(hidden_states)
 
         # Vocab-sharded TP + indexed embeddings: the placeholder ids (>= EMBEDDING_INDEX)
         # fell outside every rank's vocab slice, so the masked lookup + SUM-reduce left

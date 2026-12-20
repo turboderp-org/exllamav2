@@ -219,13 +219,40 @@ class DFlashDrafter:
         self.sliding_window = cfg.get("sliding_window", _DFLASH_SLIDING_WINDOW)
         self.rms_norm_eps = cfg.get("rms_norm_eps", 1e-6)
         self.vocab_size = cfg.get("vocab_size", _DFLASH_VOCAB)
-        self.block_size = int(cfg.get("block_size", _DFLASH_BLOCK_SIZE))
+        # DFlash2 (Muse-Glimmer assistant) nests block_size under dflash_config; v1 keeps
+        # it top-level. Read dc first, then cfg, then the documented default.
+        self.block_size = int(dc.get("block_size", cfg.get("block_size", _DFLASH_BLOCK_SIZE)))
         self.mask_token_id = int(dc.get("mask_token_id", _DFLASH_MASK_TOKEN_ID))
         self.target_layer_ids = list(dc.get("target_layer_ids", _DFLASH_TARGET_LAYER_IDS))
         self.num_target_layers = cfg.get("num_target_layers", self.tcfg.num_hidden_layers)
-        self.rope_theta = float(cfg.get("rope_theta", _DFLASH_ROPE_THETA))
-        self.softcap = cfg.get("final_logit_softcapping", _DFLASH_SOFTCAP)
+        # DFlash2 nests rope_theta under rope_parameters; v1 keeps it top-level.
+        _rp = cfg.get("rope_parameters", {}) or {}
+        self.rope_theta = float(cfg.get("rope_theta", _rp.get("rope_theta", _DFLASH_ROPE_THETA)))
+        # The target's softcap governs the borrowed head (DFlash2 config omits it).
+        self.softcap = cfg.get("final_logit_softcapping",
+                               getattr(self.tcfg, "final_logit_softcapping", _DFLASH_SOFTCAP))
         self.sm_scale = self.head_dim ** -0.5
+
+        # DFlash2 (meta-models/Muse-Glimmer-1.5-30B-assistant, "DFlash2DraftModel"): adds a
+        # two-tap dynamic grouped causal conv around each attention/MLP sublayer and a
+        # low-rank pairwise candidate selector. Detected by the conv/selector fields in
+        # dflash_config (absent on every v1 checkpoint). Reference math: NeMo AutoModel
+        # nemo_automodel/components/speculative/dflash/draft_qwen3_dflash2.py.
+        self.is_dflash2 = ("conv_kernel_size" in dc or "selector_rank" in dc)
+        self.conv_kernel_size = int(dc.get("conv_kernel_size", 2))
+        self.conv_group_size = int(dc.get("conv_group_size", 16))
+        self.selector_rank = int(dc.get("selector_rank", 256))
+        self.selector_top_k = int(dc.get("selector_top_k", 16))
+        # The draft is trained against the target's TRANSFORMED logits (output_multiplier
+        # then softcap); both must be applied to the borrowed head. v1 targets have no
+        # output_multiplier (1.0). Read from the target config.
+        self.output_multiplier = float(getattr(self.tcfg, "output_multiplier", 1.0) or 1.0)
+        if self.is_dflash2:
+            assert self.hidden_size % self.conv_group_size == 0, \
+                "DFlash2 hidden_size must be divisible by conv_group_size"
+            # The pairwise selector indexes the full vocabulary; a sparse head subset
+            # would misalign the codebooks. Force the full head for DFlash2.
+            self.sparse_head_columns = 0
 
         assert self.hidden_size == self.tcfg.hidden_size, \
             "DFlash draft hidden size must match the target's"
@@ -292,6 +319,33 @@ class DFlashDrafter:
                 down = g(f"{prefix}.mlp.down_proj.weight"),
             ))
         self.fused_kv = torch.cat(kv_rows, dim = 0)   # (L*2*nkv*hd, hidden)
+
+        # DFlash2: per-sublayer dynamic conv (base_kernel [2, kernel, H] = [pre/post,
+        # kernel, H]; kernel_projection [2*kernel*groups, H]) and the pairwise candidate
+        # selector (hidden_projection [rank, H], predecessor/successor_codebook
+        # [vocab, rank]). Kept fp16 on the draft device; the conv runs in fp32.
+        self.attn_conv_base = []
+        self.attn_conv_proj = []
+        self.mlp_conv_base = []
+        self.mlp_conv_proj = []
+        self.sel_hidden_proj = None
+        self.sel_pred_codebook = None
+        self.sel_succ_codebook = None
+        if self.is_dflash2:
+            for i in range(self.num_hidden_layers):
+                p = f"layers.{i}"
+                self.attn_conv_base.append(g(f"{p}.attention_conv.base_kernel"))
+                self.attn_conv_proj.append(g(f"{p}.attention_conv.kernel_projection.weight"))
+                self.mlp_conv_base.append(g(f"{p}.mlp_conv.base_kernel"))
+                self.mlp_conv_proj.append(g(f"{p}.mlp_conv.kernel_projection.weight"))
+            self.sel_hidden_proj = g("candidate_selector.hidden_projection.weight")
+            # Codebooks are bare nn.Parameter buffers (no ".weight" suffix).
+            self.sel_pred_codebook = g("candidate_selector.predecessor_codebook")
+            self.sel_succ_codebook = g("candidate_selector.successor_codebook")
+            assert self.sel_pred_codebook.shape == (self.vocab_size, self.selector_rank), \
+                f"selector predecessor codebook {tuple(self.sel_pred_codebook.shape)}"
+            assert self.sel_succ_codebook.shape == (self.vocab_size, self.selector_rank), \
+                f"selector successor codebook {tuple(self.sel_succ_codebook.shape)}"
 
         # Q6 weight-only option (EXL2_MTP_WEIGHTS=q6). DFlash's parallel block pass
         # has m > 16, so it uses a block-dequant fp16 GEMM (not the m<=16 GEMV).
@@ -524,10 +578,18 @@ class DFlashDrafter:
         lpl = torch.tensor([kv_len - (pages - 1) * _PAGE], dtype = torch.int32,
                            device = self.dev)
         qo_indptr = torch.tensor([0, q_len], dtype = torch.int32, device = self.dev)
-        for wrap, causal, window in (
-            (self._wrap_swa, True, self.sliding_window - 1),
-            (self._wrap_full, False, -1),
-        ):
+        # DFlash2 (Muse-Glimmer): every layer is sliding AND bidirectional within the
+        # block (HF create_bidirectional_sliding_window_mask). causal=False + window_left
+        # gives queries access to the whole block plus the last `sliding_window` context
+        # tokens -- exactly the reference mask, since the block (<=16) is far shorter than
+        # the window (2048) and there are no keys beyond the block. v1 keeps causal SWA.
+        if self.is_dflash2:
+            geom = ((self._wrap_swa, False, self.sliding_window - 1),
+                    (self._wrap_full, False, self.sliding_window - 1))
+        else:
+            geom = ((self._wrap_swa, True, self.sliding_window - 1),
+                    (self._wrap_full, False, -1))
+        for wrap, causal, window in geom:
             wrap.plan(
                 qo_indptr = qo_indptr,
                 paged_kv_indptr = indptr,
@@ -558,6 +620,111 @@ class DFlashDrafter:
         tid = ids.to("cpu", non_blocking = False).long()
         e = self._t_embed_full[tid]
         return e.to(self.dev, non_blocking = True)
+
+    # ------------------------------------------------------------------ DFlash2 conv / selector
+
+    def _grouped_convolve(self, x, base_k, dyn, block_size):
+        """Two-tap dynamic depthwise conv, block-local (NeMo _grouped_dynamic_convolve).
+
+        out_t = sum_offset (base_k[offset, c] + dyn[t, offset, g(c)]) * x_{t-offset},
+        where g(c) = c // conv_group_size and a tap never crosses a block boundary
+        (block position 0 reads zero padding). x (1, q_len, H) fp16; base_k (kernel, H);
+        dyn (1, q_len, kernel, groups). Computed in fp32, cast back to x.dtype.
+        """
+        q_len, H = x.shape[1], x.shape[2]
+        cg = self.conv_group_size
+        groups = H // cg
+        kernel = self.conv_kernel_size
+        xf = x.float().view(q_len, groups, cg)
+        basef = base_k.float().view(kernel, groups, cg)
+        dynf = dyn.float().view(q_len, kernel, groups)
+        out = torch.zeros_like(xf)
+        t_idx = torch.arange(q_len, device = x.device)
+        within = t_idx % block_size
+        for offset in range(kernel):
+            coef = basef[offset].unsqueeze(0) + dynf[:, offset, :].unsqueeze(-1)
+            if offset == 0:
+                shifted = xf
+            else:
+                shifted = torch.zeros_like(xf)
+                valid = within >= offset
+                shifted[valid] = xf[(t_idx - offset)[valid]]
+            out = out + coef * shifted
+        return out.view(1, q_len, H).to(x.dtype)
+
+    def _conv_prepare(self, x, base, proj, block_size):
+        """Pre-sublayer conv + the post-sublayer coefficients (NeMo prepare).
+        base (2, kernel, H); proj (2*kernel*groups, H). Returns (convolved, post_dyn)."""
+        q_len, H = x.shape[1], x.shape[2]
+        groups = H // self.conv_group_size
+        kernel = self.conv_kernel_size
+        dyn = self._mm(x.view(q_len, H), proj).view(1, q_len, 2, kernel, groups)
+        convolved = self._grouped_convolve(x, base[0], dyn[..., 0, :, :], block_size)
+        return convolved, dyn[..., 1, :, :]
+
+    def _conv_finish(self, x, post_dyn, base, block_size):
+        """Post-sublayer conv (NeMo finish), using the second base kernel."""
+        return self._grouped_convolve(x, base[1], post_dyn, block_size)
+
+    def _draft2_layers(self, x, pos, q_len):
+        """DFlash2 block forward: conv around each attention/MLP sublayer. Writes the
+        block (noise) K/V into the draft cache exactly like v1, then returns the
+        pre-final-norm hidden states (1, q_len, H)."""
+        nq, nkv, hd = self.num_q_heads, self.num_kv_heads, self.head_dim
+        for li, layer in enumerate(self.layers):
+            residual = x
+            y = _rmsnorm(x, layer.input_ln, self.rms_norm_eps)
+            y, attn_dyn = self._conv_prepare(y, self.attn_conv_base[li],
+                                             self.attn_conv_proj[li], q_len)
+            q = self._mm(y, layer.q_proj).view(1, q_len, nq, hd)
+            _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
+            self._rope(q, pos, nq)
+            k = self._mm(y, layer.k_proj).view(1, q_len, nkv, hd)
+            _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
+            self._rope(k, pos, nkv)
+            v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
+            self.k_cache[li][pos : pos + q_len].copy_(k.view(q_len, nkv, hd))
+            self.v_cache[li][pos : pos + q_len].copy_(v.view(q_len, nkv, hd))
+            k_pages = self.k_cache[li].view(-1, _PAGE, nkv, hd)
+            v_pages = self.v_cache[li].view(-1, _PAGE, nkv, hd)
+            out = self._wrap_swa.run(q.view(q_len, nq, hd), (k_pages, v_pages))
+            a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
+            a = self._conv_finish(a, attn_dyn, self.attn_conv_base[li], q_len)
+            x = residual + a
+            residual = x
+            y = _rmsnorm(x, layer.post_attn_ln, self.rms_norm_eps)
+            y, mlp_dyn = self._conv_prepare(y, self.mlp_conv_base[li],
+                                            self.mlp_conv_proj[li], q_len)
+            m = self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
+            m = self._conv_finish(m, mlp_dyn, self.mlp_conv_base[li], q_len)
+            x = residual + m
+        return x
+
+    def _selector_walk(self, hidden, logits, anchor, window):
+        """Greedy pairwise path walk (NeMo CandidateSelector.walk, temperature 0).
+
+        S_t(a, b) = U_t(b) + <A(a) * H(h_t), B(b)> over the top-k draft candidates;
+        position 0's predecessor is the anchor, each later position's predecessor is
+        the token just picked. Deterministic -> rides the driver's greedy-draft accept
+        walk (BUG 104), which makes the emitted stream exactly target-autoregressive.
+        hidden (1, q_len, H) post-norm; logits (1, q_len, vocab) transformed.
+        """
+        h_mask = hidden[0, 1:, :]                       # (W, H)
+        lg = logits[0, 1:, :].float()                   # (W, vocab)
+        unary, cand = torch.topk(lg, self.selector_top_k, dim = -1)   # (W, k)
+        gate_h = self._mm(h_mask, self.sel_hidden_proj).float()       # (W, rank)
+        pred_cb = self.sel_pred_codebook
+        succ_cb = self.sel_succ_codebook
+        pred = int(anchor)
+        path = torch.empty(window, dtype = torch.long, device = self.dev)
+        for t in range(window):
+            gate = pred_cb[pred].float() * gate_h[t]    # (rank,)
+            succ = succ_cb[cand[t]].float()             # (k, rank)
+            scores = unary[t] + succ @ gate             # (k,)
+            tok = int(cand[t, int(scores.argmax())])
+            path[t] = tok
+            pred = tok
+        return path.view(1, window)
 
     def draft_window(self, last_token: torch.Tensor, last_state, pos: int,
                      window: int | None = None, return_logits: bool = False):
@@ -594,28 +761,31 @@ class DFlashDrafter:
         x = self._embed(ids).view(1, q_len, self.hidden_size)
 
         nq, nkv, hd = self.num_q_heads, self.num_kv_heads, self.head_dim
-        for li, layer in enumerate(self.layers):
-            y = _rmsnorm(x, layer.input_ln, self.rms_norm_eps)
-            q = self._mm(y, layer.q_proj).view(1, q_len, nq, hd)
-            _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
-            self._rope(q, pos, nq)
-            k = self._mm(y, layer.k_proj).view(1, q_len, nkv, hd)
-            _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
-            self._rope(k, pos, nkv)
-            v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
-            # Block (noise) K/V into the position-indexed cache; the attention
-            # below reads context [0, pos) + block [pos, pos+q_len). The next
-            # round's context feed overwrites the accepted prefix.
-            self.k_cache[li][pos : pos + q_len].copy_(k.view(q_len, nkv, hd))
-            self.v_cache[li][pos : pos + q_len].copy_(v.view(q_len, nkv, hd))
-            wrap = self._wrap_full if layer.is_full else self._wrap_swa
-            k_pages = self.k_cache[li].view(-1, _PAGE, nkv, hd)
-            v_pages = self.v_cache[li].view(-1, _PAGE, nkv, hd)
-            out = wrap.run(q.view(q_len, nq, hd), (k_pages, v_pages))
-            a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
-            x = x + a
-            y = _rmsnorm(x, layer.post_attn_ln, self.rms_norm_eps)
-            x = x + self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
+        if self.is_dflash2:
+            x = self._draft2_layers(x, pos, q_len)
+        else:
+            for li, layer in enumerate(self.layers):
+                y = _rmsnorm(x, layer.input_ln, self.rms_norm_eps)
+                q = self._mm(y, layer.q_proj).view(1, q_len, nq, hd)
+                _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
+                self._rope(q, pos, nq)
+                k = self._mm(y, layer.k_proj).view(1, q_len, nkv, hd)
+                _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
+                self._rope(k, pos, nkv)
+                v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
+                # Block (noise) K/V into the position-indexed cache; the attention
+                # below reads context [0, pos) + block [pos, pos+q_len). The next
+                # round's context feed overwrites the accepted prefix.
+                self.k_cache[li][pos : pos + q_len].copy_(k.view(q_len, nkv, hd))
+                self.v_cache[li][pos : pos + q_len].copy_(v.view(q_len, nkv, hd))
+                wrap = self._wrap_full if layer.is_full else self._wrap_swa
+                k_pages = self.k_cache[li].view(-1, _PAGE, nkv, hd)
+                v_pages = self.v_cache[li].view(-1, _PAGE, nkv, hd)
+                out = wrap.run(q.view(q_len, nq, hd), (k_pages, v_pages))
+                a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
+                x = x + a
+                y = _rmsnorm(x, layer.post_attn_ln, self.rms_norm_eps)
+                x = x + self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
 
         x = _rmsnorm(x, self.final_norm, self.rms_norm_eps)
         # Sparse head probe (miss gate) on the last mask row's hidden state.
@@ -628,14 +798,23 @@ class DFlashDrafter:
             logits = self.sparse.logits(x)            # (1, q_len, columns)
         else:
             logits = self._mm(x, self.head)           # (1, q_len, vocab)
+            # DFlash2: the draft is trained against the target's transformed logits
+            # (output_multiplier then softcap); apply both before the selector walk.
+            if self.output_multiplier != 1.0:
+                logits = logits * self.output_multiplier
             if self.softcap:
                 ext_c.softcap_(logits, float(self.softcap))
             if self.head_padding > 0:
                 logits[:, :, -self.head_padding:] = -65504.
         # Mask positions only: row 0 is the anchor (already decided).
-        draft = logits[0, 1:, :].argmax(dim = -1).view(1, window)
-        if use_sparse:
-            draft = self.sparse.map_ids(draft)
+        if self.is_dflash2:
+            # Pairwise greedy path walk; the anchor (row 0 token) is position 0's
+            # predecessor. x is the post-final-norm hidden state.
+            draft = self._selector_walk(x, logits, int(last_token.item()), window)
+        else:
+            draft = logits[0, 1:, :].argmax(dim = -1).view(1, window)
+            if use_sparse:
+                draft = self.sparse.map_ids(draft)
         return draft.cpu(), None
 
     # ------------------------------------------------------------------ sparse head lifecycle
@@ -662,6 +841,13 @@ class DFlashDrafter:
             for v in vars(L).values():
                 if torch.is_tensor(v):
                     n += v.numel()
+        if self.is_dflash2:
+            for lst in (self.attn_conv_base, self.attn_conv_proj,
+                        self.mlp_conv_base, self.mlp_conv_proj):
+                n += sum(t.numel() for t in lst)
+            for t in (self.sel_hidden_proj, self.sel_pred_codebook, self.sel_succ_codebook):
+                if t is not None:
+                    n += t.numel()
         if self.k_cache is not None:
             n += sum(t.numel() for t in self.k_cache) + sum(t.numel() for t in self.v_cache)
         return n * 2

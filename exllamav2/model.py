@@ -264,6 +264,11 @@ class ExLlamaV2:
                 norm = ExLlamaV2LayerNorm(self, _norm_key)
             elif cfg.arch.lm.norm == "rmsnorm":
                 norm = ExLlamaV2RMSNorm(self, _norm_key)
+                # Muse-Glimmer: the final norm is plain (x*w) even though the per-layer
+                # norms are centered (1+w).
+                _fcb = getattr(cfg.arch.lm, "final_norm_constant_bias", None)
+                if _fcb is not None:
+                    norm._bias_override = _fcb
             else:
                 raise ValueError("unknown norm type")
             self.modules += [norm]
@@ -2568,6 +2573,8 @@ class ExLlamaV2:
         if x is not None and x.is_cuda:
             context = self.get_device_context(x.device.index)
             torch.cuda.set_stream(context.stream)
+        if x is not None and self.config.output_multiplier != 1.0:
+            x.mul_(self.config.output_multiplier)
         if x is not None and self.config.final_logit_softcapping:
             ext_c.softcap_(x, self.config.final_logit_softcapping)
         if x is not None:
@@ -2910,6 +2917,8 @@ class ExLlamaV2:
         # if x is not None and self.config.logit_scale != 1:
         #     x.mul_(self.config.logit_scale)
 
+        if x is not None and self.config.output_multiplier != 1.0:
+            x.mul_(self.config.output_multiplier)
         if x is not None and self.config.final_logit_softcapping:
             ext_c.softcap_(x, self.config.final_logit_softcapping)
 
