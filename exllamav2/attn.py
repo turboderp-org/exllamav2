@@ -3209,8 +3209,24 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 if offsets is not None:
                     position_offsets = position_offsets + offsets
 
-            ext_c.rope_(query_states, sin, cos, past_len_rope, num_attention_heads, head_dim, position_offsets, self.archparams.rope_style == RopeStyle.NEOX)
-            ext_c.rope_(key_states, sin, cos, past_len_rope, num_key_value_heads, head_dim, position_offsets, self.archparams.rope_style == RopeStyle.NEOX)
+            # BUG 43 (replicated path): under TP graph capture a host past_len bakes the
+            # capture-time position into the graph, freezing the Q/K rotation at every
+            # replay (K corrupt, V intact -> degenerate decode from the second step).
+            # The sharded TP path already reads the position from device memory
+            # (past_len=-1 makes rope_ read pos_tp[blockIdx.z]); replicated layers run
+            # forward_torch and need the same contract. Offsets cases stay on the host
+            # path (not graph-captured for replicated decode).
+            _ctx = getattr(self.model, "tp_context", None)
+            if (_ctx is not None and _ctx.graph_mode
+                    and getattr(self, "_tp_replicated", False)
+                    and attn_params.position_offsets is None
+                    and attn_params.rope_offsets is None):
+                _rope_off = _ctx.pos_tp.get(self.device_idx, _ctx.pos)
+                ext_c.rope_(query_states, sin, cos, -1, num_attention_heads, head_dim, _rope_off, self.archparams.rope_style == RopeStyle.NEOX)
+                ext_c.rope_(key_states, sin, cos, -1, num_key_value_heads, head_dim, _rope_off, self.archparams.rope_style == RopeStyle.NEOX)
+            else:
+                ext_c.rope_(query_states, sin, cos, past_len_rope, num_attention_heads, head_dim, position_offsets, self.archparams.rope_style == RopeStyle.NEOX)
+                ext_c.rope_(key_states, sin, cos, past_len_rope, num_key_value_heads, head_dim, position_offsets, self.archparams.rope_style == RopeStyle.NEOX)
 
 
         # Add keys and values to cache

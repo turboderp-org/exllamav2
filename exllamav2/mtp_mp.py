@@ -1421,7 +1421,14 @@ class MTPMPBatchDriver:
         self.t_gather += self._time.perf_counter() - _t
         base_tok = torch.tensor([[self.rows[r]["pending_bonus"]] for r in rows],
                                 dtype=torch.long)
-        base_state = torch.cat([self.rows[r]["last_state"] for r in rows], dim=0)
+        # DFlash drafts from its aux-fed context KV and ignores base_state
+        # (draft_window_batch passes None). Its rounded rows store a (1,1,1) dummy
+        # last_state while a freshly admitted row stores the (1,1,H) prefill state;
+        # catting them crashes at B>=2. Skip the unused gather for DFlash.
+        if getattr(self.drafter, "is_dflash", False):
+            base_state = None
+        else:
+            base_state = torch.cat([self.rows[r]["last_state"] for r in rows], dim=0)
         _t = self._time.perf_counter()
         if W > 0:
             draft = self.drafter.draft_window_batch(

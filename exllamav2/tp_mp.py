@@ -2048,6 +2048,12 @@ def _worker_forward(ctx, input_ids, past_len, seq_len, batch_size, last_id_only,
     if input_ids.device.index != dev:
         input_ids = input_ids.to(dev)
 
+    # The scalar forward position is past_len. The paged cache derives forward_chunk
+    # past_len from the GLOBAL current_seq_len, which mtp_set_seq_len_row leaves stale
+    # (it only sets seq_lens[row]). Without this the DFlash per-row verify graph stages
+    # position 0 and writes the bonus/draft KV over the prompt (frontier KV never written).
+    if cache is not None:
+        cache.current_seq_len = past_len
     r = model.forward(
         input_ids,
         cache = cache,
