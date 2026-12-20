@@ -198,6 +198,10 @@ class DFlashDrafter:
         self.max_batch = 1
         self._cur_row = 0
         self.depth = 0
+        self._ring = None        # DFlash2: sliding-window ring depth (None = full)
+        self._ring_start = 0
+        self._ring_len = 0
+        self._ring_phys = None
         self._ctx_len = [0]      # per-row committed context length (== target pos)
         self._last_aux_store = [None]  # per-row (1, n_features*hidden) CPU aux row
 
@@ -561,10 +565,19 @@ class DFlashDrafter:
         r = self._cur_row
         ks = k.abs().amax(dim = -1, keepdim = True).clamp_min(1e-8) / 127.0
         vs = v.abs().amax(dim = -1, keepdim = True).clamp_min(1e-8) / 127.0
-        self._k_store[li][r, p0:p0 + rows].copy_(torch.round(k / ks).clamp_(-127, 127).to(torch.int8))
-        self._v_store[li][r, p0:p0 + rows].copy_(torch.round(v / vs).clamp_(-127, 127).to(torch.int8))
-        self._k_scale[li][r, p0:p0 + rows].copy_(ks)
-        self._v_scale[li][r, p0:p0 + rows].copy_(vs)
+        kq = torch.round(k / ks).clamp_(-127, 127).to(torch.int8)
+        vq = torch.round(v / vs).clamp_(-127, 127).to(torch.int8)
+        if self._ring:
+            idx = torch.arange(p0, p0 + rows, device = self.dev) % self._ring
+            self._k_store[li][r, idx] = kq
+            self._v_store[li][r, idx] = vq
+            self._k_scale[li][r, idx] = ks
+            self._v_scale[li][r, idx] = vs
+        else:
+            self._k_store[li][r, p0:p0 + rows].copy_(kq)
+            self._v_store[li][r, p0:p0 + rows].copy_(vq)
+            self._k_scale[li][r, p0:p0 + rows].copy_(ks)
+            self._v_scale[li][r, p0:p0 + rows].copy_(vs)
 
     def _kv_deq_pages(self, li, n):
         """Dequant the current row's used prefix [0, n) into the shared transient
@@ -575,6 +588,20 @@ class DFlashDrafter:
         nkv, hd = self.num_kv_heads, self.head_dim
         return (self._kv_deq_k.view(-1, _PAGE, nkv, hd),
                 self._kv_deq_v.view(-1, _PAGE, nkv, hd))
+
+    def _kv_deq_ring(self, li, start, length):
+        """Ring variant: dequant the logical window [start, start+length) into the
+        shared transient buffers IN LOGICAL ORDER (gather by physical slot), so the
+        plan's page indices are the identity arange(length) with page_size 1."""
+        r = self._cur_row
+        idx = torch.arange(start, start + length, device = self.dev) % self._ring
+        self._kv_deq_k[:length].copy_(self._k_store[li][r, idx].half()
+                                      * self._k_scale[li][r, idx])
+        self._kv_deq_v[:length].copy_(self._v_store[li][r, idx].half()
+                                      * self._v_scale[li][r, idx])
+        nkv, hd = self.num_kv_heads, self.head_dim
+        return (self._kv_deq_k.view(-1, 1, nkv, hd),
+                self._kv_deq_v.view(-1, 1, nkv, hd))
 
     # ------------------------------------------------------------------ KV cache / rope
 
@@ -591,7 +618,20 @@ class DFlashDrafter:
         place outside it (the _alloc_mtp_kv contract).
         """
         assert self._k_store is None, "alloc_kv called twice"
-        depth = ((max_seq_len + self.block_size + _PAGE - 1) // _PAGE) * _PAGE
+        # DFlash2: EVERY layer is sliding-window (bidirectional within the block),
+        # so attention never reads context older than sliding_window tokens. Keep
+        # only a ring of the last sliding_window + block_size positions instead of
+        # full-depth KV -- ~2176 tokens/row vs max_seq_len (81920): ~30x less draft
+        # KV, which makes fp16 draft KV affordable (the int8 per-(token,head) quant
+        # measurably degrades draft agreement). v1 has FULL-attention layers that
+        # read the whole context -> keeps the full-depth position-indexed cache.
+        self._ring = None
+        if self.is_dflash2:
+            self._ring = ((self.sliding_window + self.block_size + _PAGE - 1)
+                          // _PAGE) * _PAGE
+            depth = self._ring
+        else:
+            depth = ((max_seq_len + self.block_size + _PAGE - 1) // _PAGE) * _PAGE
         self.depth = depth
         self.max_batch = max(1, int(max_batch))
         self._cur_row = 0
@@ -617,8 +657,10 @@ class DFlashDrafter:
                 self._kv_deq_k = torch.zeros((depth, nkv, hd), dtype = torch.half, device = self.dev)
                 self._kv_deq_v = torch.zeros((depth, nkv, hd), dtype = torch.half, device = self.dev)
             # RoPE tables: own theta (1e6) and head_dim (128), NEOX style,
-            # (1, 1, maxpos, hd) fp16 -- the ext_c.rope_ table contract.
-            maxpos = depth + _PAGE
+            # (1, 1, maxpos, hd) fp16 -- the ext_c.rope_ table contract. Positions
+            # are ABSOLUTE even with the ring KV (the ring only limits stored
+            # context), so the table must cover max_seq_len, not the ring depth.
+            maxpos = max(max_seq_len, depth) + self.block_size + _PAGE
             inv_freq = 1.0 / (self.rope_theta ** (
                 torch.arange(0, hd, 2, device = self.dev).float() / hd))
             t = torch.arange(maxpos, device = self.dev, dtype = torch.float32)
@@ -678,7 +720,13 @@ class DFlashDrafter:
             return
         assert p0 <= self.ctx_len, \
             f"DFlash context hole: feed at {p0} with ctx_len {self.ctx_len}"
-        assert p0 + rows <= self.depth, "DFlash context exceeds draft KV depth"
+        # Ring (DFlash2): total context may exceed the ring -- only the last
+        # ring_depth positions are kept (attention never reads older). Each
+        # chunk must fit the ring so a wrapped write never overwrites itself.
+        assert self._ring or p0 + rows <= self.depth, \
+            "DFlash context exceeds draft KV depth"
+        assert not self._ring or _CTX_CHUNK <= self._ring, \
+            "DFlash context chunk exceeds ring depth"
         nkv, hd = self.num_kv_heads, self.head_dim
         L = self.num_hidden_layers
         for s in range(0, rows, _CTX_CHUNK):
@@ -692,6 +740,10 @@ class DFlashDrafter:
                 self._rope(k.view(1, e - s, nkv, hd), p0 + s, nkv)
                 if self._kv_int8:
                     self._kv_quant_store(li, k, kv[:, li, 1], p0 + s, e - s)
+                elif self._ring:
+                    idx = torch.arange(p0 + s, p0 + e, device = self.dev) % self._ring
+                    self.k_cache[li][idx] = k
+                    self.v_cache[li][idx] = kv[:, li, 1]
                 else:
                     self.k_cache[li][p0 + s : p0 + e].copy_(k)
                     self.v_cache[li][p0 + s : p0 + e].copy_(kv[:, li, 1])
@@ -747,12 +799,24 @@ class DFlashDrafter:
         if src == dst:
             self.trim_row(dst, n)
             return
-        for li in range(self.num_hidden_layers):
-            self._k_store[li][dst, :n].copy_(self._k_store[li][src, :n])
-            self._v_store[li][dst, :n].copy_(self._v_store[li][src, :n])
-            if self._kv_int8:
-                self._k_scale[li][dst, :n].copy_(self._k_scale[li][src, :n])
-                self._v_scale[li][dst, :n].copy_(self._v_scale[li][src, :n])
+        if self._ring:
+            # Only the last ring_depth positions exist; both rows share the same
+            # modulo mapping, so copy the surviving physical slots in place.
+            take = min(n, self._ring)
+            idx = torch.arange(n - take, n, device = self.dev) % self._ring
+            for li in range(self.num_hidden_layers):
+                self._k_store[li][dst, idx] = self._k_store[li][src, idx]
+                self._v_store[li][dst, idx] = self._v_store[li][src, idx]
+                if self._kv_int8:
+                    self._k_scale[li][dst, idx] = self._k_scale[li][src, idx]
+                    self._v_scale[li][dst, idx] = self._v_scale[li][src, idx]
+        else:
+            for li in range(self.num_hidden_layers):
+                self._k_store[li][dst, :n].copy_(self._k_store[li][src, :n])
+                self._v_store[li][dst, :n].copy_(self._v_store[li][src, :n])
+                if self._kv_int8:
+                    self._k_scale[li][dst, :n].copy_(self._k_scale[li][src, :n])
+                    self._v_scale[li][dst, :n].copy_(self._v_scale[li][src, :n])
         self._ctx_len[dst] = min(n, self._ctx_len[src])
         self._last_aux_store[dst] = (self._last_aux_store[src].clone()
                                      if self._last_aux_store[src] is not None else None)
@@ -765,16 +829,34 @@ class DFlashDrafter:
         n = int(self._ctx_len[row])
         if n <= 0 or self._k_store is None:
             return None
+        if self._ring:
+            # Export the surviving window in LOGICAL order (oldest -> newest);
+            # the absolute positions are recoverable from ctx_len + row count.
+            take = min(n, self._ring)
+            idx = torch.arange(n - take, n, device = self.dev) % self._ring
+            _k = [self._k_store[li][row, idx].detach().cpu() for li in range(self.num_hidden_layers)]
+            _v = [self._v_store[li][row, idx].detach().cpu() for li in range(self.num_hidden_layers)]
+            _ks = ([self._k_scale[li][row, idx].detach().cpu() for li in range(self.num_hidden_layers)]
+                   if self._kv_int8 else None)
+            _vs = ([self._v_scale[li][row, idx].detach().cpu() for li in range(self.num_hidden_layers)]
+                   if self._kv_int8 else None)
+        else:
+            _k = [self._k_store[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+            _v = [self._v_store[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+            _ks = ([self._k_scale[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+                   if self._kv_int8 else None)
+            _vs = ([self._v_scale[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+                   if self._kv_int8 else None)
         out = {
             "ctx_len": n,
-            "k": [self._k_store[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)],
-            "v": [self._v_store[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)],
+            "k": _k,
+            "v": _v,
             "last_aux": (self._last_aux_store[row].clone()
                          if self._last_aux_store[row] is not None else None),
         }
         if self._kv_int8:
-            out["ks"] = [self._k_scale[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
-            out["vs"] = [self._v_scale[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+            out["ks"] = _ks
+            out["vs"] = _vs
         return out
 
     def import_row(self, row: int, bundle, p: int):
@@ -785,12 +867,27 @@ class DFlashDrafter:
             self._last_aux_store[row] = None
             return
         n = min(int(p), int(bundle["ctx_len"]))
-        for li in range(self.num_hidden_layers):
-            self._k_store[li][row, :n].copy_(bundle["k"][li][:n].to(self.dev, non_blocking=True))
-            self._v_store[li][row, :n].copy_(bundle["v"][li][:n].to(self.dev, non_blocking=True))
-            if self._kv_int8:
-                self._k_scale[li][row, :n].copy_(bundle["ks"][li][:n].to(self.dev, non_blocking=True))
-                self._v_scale[li][row, :n].copy_(bundle["vs"][li][:n].to(self.dev, non_blocking=True))
+        if self._ring:
+            # Bundle rows are logical (oldest -> newest) covering source positions
+            # [ctx_len_b - take_b, ctx_len_b). Restore the rows below p at their
+            # ABSOLUTE positions (same modulo mapping on every row).
+            take_b = bundle["k"][0].shape[0]
+            base = int(bundle["ctx_len"]) - take_b
+            keep = max(0, min(n - base, take_b))
+            idx = torch.arange(base, base + keep, device = self.dev) % self._ring
+            for li in range(self.num_hidden_layers):
+                self._k_store[li][row, idx] = bundle["k"][li][:keep].to(self.dev, non_blocking=True)
+                self._v_store[li][row, idx] = bundle["v"][li][:keep].to(self.dev, non_blocking=True)
+                if self._kv_int8:
+                    self._k_scale[li][row, idx] = bundle["ks"][li][:keep].to(self.dev, non_blocking=True)
+                    self._v_scale[li][row, idx] = bundle["vs"][li][:keep].to(self.dev, non_blocking=True)
+        else:
+            for li in range(self.num_hidden_layers):
+                self._k_store[li][row, :n].copy_(bundle["k"][li][:n].to(self.dev, non_blocking=True))
+                self._v_store[li][row, :n].copy_(bundle["v"][li][:n].to(self.dev, non_blocking=True))
+                if self._kv_int8:
+                    self._k_scale[li][row, :n].copy_(bundle["ks"][li][:n].to(self.dev, non_blocking=True))
+                    self._v_scale[li][row, :n].copy_(bundle["vs"][li][:n].to(self.dev, non_blocking=True))
         self._ctx_len[row] = n
         if n >= int(bundle["ctx_len"]) and bundle.get("last_aux") is not None:
             self._last_aux_store[row] = bundle["last_aux"].clone()
@@ -849,18 +946,30 @@ class DFlashDrafter:
         self._wrap_full = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             ws, "NHD", backend = "fa2")
 
-    def _plan(self, q_len: int, kv_len: int):
+    def _plan(self, q_len: int, kv_len: int, ring_indices: torch.Tensor = None):
         """One single-request plan per geometry: q_len block queries over the
         kv_len prefix (context + block). Causal right-alignment puts query i at
         absolute position kv_len - q_len + i == pos + i, matching the RoPE'd
         keys. SWA: causal + window_left = W-1 (inclusive, == the reference's
         `query_pos - key_pos < sliding_window`). Full: non-causal, no window
-        (bidirectional block + full context)."""
-        pages = (kv_len + _PAGE - 1) // _PAGE
-        indptr = torch.tensor([0, pages], dtype = torch.int32, device = self.dev)
-        indices = torch.arange(pages, dtype = torch.int32, device = self.dev)
-        lpl = torch.tensor([kv_len - (pages - 1) * _PAGE], dtype = torch.int32,
-                           device = self.dev)
+        (bidirectional block + full context).
+
+        ring_indices (DFlash2 ring KV): page_size 1 plan over the logical window;
+        the indices map logical token -> physical ring slot (fp16 path), or the
+        identity when the int8 path dequantized the window into logical order."""
+        if ring_indices is not None:
+            pages = kv_len
+            indptr = torch.tensor([0, pages], dtype = torch.int32, device = self.dev)
+            indices = ring_indices
+            lpl = torch.ones(1, dtype = torch.int32, device = self.dev)
+            page_size = 1
+        else:
+            pages = (kv_len + _PAGE - 1) // _PAGE
+            indptr = torch.tensor([0, pages], dtype = torch.int32, device = self.dev)
+            indices = torch.arange(pages, dtype = torch.int32, device = self.dev)
+            lpl = torch.tensor([kv_len - (pages - 1) * _PAGE], dtype = torch.int32,
+                               device = self.dev)
+            page_size = _PAGE
         qo_indptr = torch.tensor([0, q_len], dtype = torch.int32, device = self.dev)
         # DFlash2 (Muse-Glimmer): every layer is sliding AND bidirectional within the
         # block (HF create_bidirectional_sliding_window_mask). causal=False + window_left
@@ -882,7 +991,7 @@ class DFlashDrafter:
                 num_qo_heads = self.num_q_heads,
                 num_kv_heads = self.num_kv_heads,
                 head_dim_qk = self.head_dim,
-                page_size = _PAGE,
+                page_size = page_size,
                 causal = causal,
                 pos_encoding_mode = "NONE",
                 window_left = window,
@@ -967,7 +1076,17 @@ class DFlashDrafter:
             _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
             self._rope(k, pos, nkv)
             v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
-            if self._kv_int8:
+            if self._ring:
+                bidx = torch.arange(pos, pos + q_len, device = self.dev) % self._ring
+                if self._kv_int8:
+                    self._kv_quant_store(li, k.view(q_len, nkv, hd), v.view(q_len, nkv, hd), pos, q_len)
+                    k_pages, v_pages = self._kv_deq_ring(li, self._ring_start, self._ring_len)
+                else:
+                    self.k_cache[li][bidx] = k.view(q_len, nkv, hd)
+                    self.v_cache[li][bidx] = v.view(q_len, nkv, hd)
+                    k_pages = self.k_cache[li].view(-1, 1, nkv, hd)
+                    v_pages = self.v_cache[li].view(-1, 1, nkv, hd)
+            elif self._kv_int8:
                 self._kv_quant_store(li, k.view(q_len, nkv, hd), v.view(q_len, nkv, hd), pos, q_len)
                 k_pages, v_pages = self._kv_deq_pages(li, pos + q_len)
             else:
@@ -1032,7 +1151,7 @@ class DFlashDrafter:
         assert 1 <= window <= self.block_size - 1
         q_len = window + 1
         kv_len = pos + q_len
-        assert kv_len <= self.depth, "DFlash block exceeds draft KV depth"
+        assert self._ring or kv_len <= self.depth, "DFlash block exceeds draft KV depth"
 
         # NORMAL tensors: the first call runs inside the loader's InferenceMode
         # (load-time warmup), but these wrappers/buffers persist and are mutated
@@ -1041,7 +1160,23 @@ class DFlashDrafter:
         # Same guard as the MTP drafter's batched path (_b_ensure_wrappers/_b_plan).
         with torch.inference_mode(False):
             self._ensure_wrappers()
-            self._plan(q_len, kv_len)
+            if self._ring:
+                # Logical attention window: the oldest key query 0 can attend is
+                # pos - (sliding_window - 1); the block extends to pos + q_len.
+                start = max(0, pos - (self.sliding_window - 1))
+                length = pos + q_len - start
+                self._ring_start = start
+                self._ring_len = length
+                self._ring_phys = (torch.arange(start, start + length,
+                                                device = self.dev, dtype = torch.int64)
+                                   % self._ring).to(torch.int32)
+                # int8 dequant gathers the window into logical order -> identity
+                # indices; fp16 reads the ring slots directly -> physical map.
+                _ridx = (torch.arange(length, dtype = torch.int32, device = self.dev)
+                         if self._kv_int8 else self._ring_phys)
+                self._plan(q_len, length, ring_indices = _ridx)
+            else:
+                self._plan(q_len, kv_len)
 
         # Block input: [anchor, mask x window], target embeddings (scaled).
         ids = torch.full((1, q_len), self.mask_token_id, dtype = torch.long)
