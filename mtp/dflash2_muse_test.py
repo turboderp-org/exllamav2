@@ -29,7 +29,10 @@ CASES = [
 
 
 def build_prompt(tok, q):
-    return torch.tensor([[BOS] + tok.encode(q)], dtype=torch.long)
+    enc = tok.encode(q)
+    if hasattr(enc, "tolist"):
+        enc = enc.view(-1).tolist()
+    return torch.tensor([[BOS] + list(enc)], dtype=torch.long)
 
 
 def make_pg(with_drafter, window):

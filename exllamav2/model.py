@@ -1782,6 +1782,34 @@ class ExLlamaV2:
             if (hasattr(cache, "get_kv_i8")
                     and cache.get_kv_i8(m.layer_idx)[0] is not None):
                 continue
+            # Replicated attention (tp_kv_replicate / nkv < world): the layer runs the
+            # FULL head set locally (forward_torch / graph-safe replicated decode), so
+            # the per-split loop below cannot serve it (the TP split gives zero shards
+            # on some ranks). Plan a full-head FI decode wrapper on the layer's device
+            # so the graphed replicated decode reads a per-step-refreshed plan instead
+            # of a baked kv_len (the second-prompt cuGraphLaunch illegal-access bug).
+            if getattr(m, "_tp_replicated", False):
+                if q_len == 1:
+                    dev = m.device_idx
+                    wl = (m.sliding_window - 1) if m.sliding_window else -1
+                    if m.sliding_window:
+                        bases = [p - wb for p, wb in zip(seq_lens, window_begs)]
+                        ring_depth = getattr(cache, "kv_state_size", None)
+                    else:
+                        bases = list(seq_lens)
+                        ring_depth = None
+                    kc, _ = cache.get_kv_state(m.layer_idx, 1, 0, 1)
+                    kc = kc[dev] if isinstance(kc, list) else kc
+                    rkey = (dev, m.num_attention_heads, m.num_key_value_heads,
+                            m.head_dim, m.scaling, wl, B)
+                    row_kvs = [base + 1 for base in bases]
+                    if ring_depth:
+                        row_kvs = [min(l, ring_depth) for l in row_kvs]
+                    if rkey not in seen and all(l >= 1 for l in row_kvs):
+                        seen.add(rkey)
+                        if ctx.fi_decode_plan(rkey, row_kvs, kc, row_map):
+                            planned = True
+                continue
             # SWA layers keep K/V in a ring: row i's valid length is ring-relative
             # (seq_len - window_beg + i + 1), clamped to the ring depth. Full layers use
             # the absolute causal prefix seq_len + i + 1.

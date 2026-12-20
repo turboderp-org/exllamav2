@@ -2001,6 +2001,12 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             # forward_torch expects a plain cache (tensor get_kv_state); the MP
             # rank view returns per-device lists for the TP forward paths.
             plain_cache = getattr(cache, "_cache", cache)
+            # Graphed decode: route through the graph-safe KV write + refreshed FI paged
+            # decode plan (full heads) instead of forward_torch's baked-kv_len path.
+            _repl_gd = (ctx.graph_mode and hidden_states.shape[1] == 1 and not intermediates
+                        and use_flashinfer(cfg) and not cfg.attn_logit_softcapping)
+            if _repl_gd:
+                kwargs = dict(kwargs, _repl_graph_decode=True)
             out = self.forward_torch(full, plain_cache, attn_params, past_len,
                                      intermediates, loras, **kwargs)
             if intermediates:
@@ -3209,65 +3215,92 @@ class ExLlamaV2Attention(ExLlamaV2Module):
 
         # Add keys and values to cache
 
+        # Graph-safe replicated decode (tp_kv_replicate / nkv<world): the ordinary
+        # forward_torch path writes K/V at a host-int narrow offset and runs non-paged
+        # attention over a narrowed prefix -- both bake kv_len into a captured graph, so
+        # a later replay at a different kv_len dereferences stale memory (the Muse-Glimmer
+        # second-prompt cuGraphLaunch illegal-access bug). In TP graph mode the replicated
+        # layer instead writes K/V at a DEVICE position and reads the per-step-refreshed
+        # FlashInfer paged decode plan (full heads), exactly like the sharded TP decode.
+        _repl_gd = kwargs.get("_repl_graph_decode", False)
+
         if cache is not None:
 
             batch_keys, batch_values = cache.get_kv_state(self.layer_idx, batch_size, 0, past_len)
 
-            # BUG 94: sliding layers keep K/V in a ring (kv_state_size deep). The
-            # model.forward chunk loop shifts the ring and advances window_beg before
-            # each chunk, so writes/reads here must be ring-relative, not absolute.
-            # Full-attention layers keep the ordinary full-length buffer.
-            _is_swa = getattr(cache, "is_swa_layer", None)
-            if _is_swa is not None and _is_swa[self.layer_idx]:
-                _rel = past_len - getattr(cache, "window_beg", 0)
+            if _repl_gd:
+                _ctx = self.model.tp_context
+                dev = self.device_idx
+                _wp = (_ctx.ring_pos_tp.get(dev, _ctx.ring_pos) if self.sliding_window
+                       else _ctx.pos_tp.get(dev, _ctx.pos))
+                ext_c.kv_write(
+                    key_states, value_states, batch_keys, batch_values,
+                    _wp, batch_size, q_len, num_key_value_heads, head_dim,
+                    _ctx.row_map_tp.get(dev, _ctx.row_map)
+                )
+                _fi_key = (dev, num_attention_heads, num_key_value_heads, head_dim,
+                           self.scaling,
+                           (self.sliding_window - 1) if self.sliding_window else -1,
+                           batch_size)
+                attn_output = _ctx.fi_decode_run(_fi_key, query_states, batch_keys, batch_values)
+                attn_output = attn_output.reshape(batch_size, q_len, num_attention_heads * head_dim)
             else:
-                _rel = past_len
+                # BUG 94: sliding layers keep K/V in a ring (kv_state_size deep). The
+                # model.forward chunk loop shifts the ring and advances window_beg before
+                # each chunk, so writes/reads here must be ring-relative, not absolute.
+                # Full-attention layers keep the ordinary full-length buffer.
+                _is_swa = getattr(cache, "is_swa_layer", None)
+                if _is_swa is not None and _is_swa[self.layer_idx]:
+                    _rel = past_len - getattr(cache, "window_beg", 0)
+                else:
+                    _rel = past_len
 
-            new_keys = batch_keys.narrow(1, _rel, q_len).narrow(0, 0, batch_size)
-            new_values = batch_values.narrow(1, _rel, q_len).narrow(0, 0, batch_size)
-            new_keys.copy_(key_states)
-            new_values.copy_(value_states)
+                new_keys = batch_keys.narrow(1, _rel, q_len).narrow(0, 0, batch_size)
+                new_values = batch_values.narrow(1, _rel, q_len).narrow(0, 0, batch_size)
+                new_keys.copy_(key_states)
+                new_values.copy_(value_states)
 
-            # Key/value tensors with past (valid ring prefix for sliding layers; the
-            # attention functions apply the sliding window on top of it)
-            key_states = batch_keys.narrow(1, 0, _rel + q_len).narrow(0, 0, batch_size)
-            value_states = batch_values.narrow(1, 0, _rel + q_len).narrow(0, 0, batch_size)
+                # Key/value tensors with past (valid ring prefix for sliding layers; the
+                # attention functions apply the sliding window on top of it)
+                key_states = batch_keys.narrow(1, 0, _rel + q_len).narrow(0, 0, batch_size)
+                value_states = batch_values.narrow(1, 0, _rel + q_len).narrow(0, 0, batch_size)
 
-        use_flash_attn = has_flash_attn and not cfg.no_flash_attn
-        use_xformers = has_xformers and not cfg.no_xformers
-        # `_attn_flash` serves FlashInfer too, so it is usable without flash-attn.
-        use_fast_attn = use_flash_attn or use_flashinfer(cfg)
+        if not _repl_gd:
+            use_flash_attn = has_flash_attn and not cfg.no_flash_attn
+            use_xformers = has_xformers and not cfg.no_xformers
+            # `_attn_flash` serves FlashInfer too, so it is usable without flash-attn.
+            use_fast_attn = use_flash_attn or use_flashinfer(cfg)
 
-        # Select attention function
+            # Select attention function
 
-        if not (use_fast_attn or use_xformers) or not attn_params.is_causal():
-            attn_func = self._attn_torch
-        elif use_fast_attn:
-            attn_func = self._attn_flash
-        else:
-            attn_func = self._attn_xformers
+            if not (use_fast_attn or use_xformers) or not attn_params.is_causal():
+                attn_func = self._attn_torch
+            elif use_fast_attn:
+                attn_func = self._attn_flash
+            else:
+                attn_func = self._attn_xformers
 
-        if os.environ.get("EXL2_TP_DUMP") and self.layer_idx == 0:
-            torch.save({
-                "post_norm": post_norm.detach().float().cpu(),
-                "q4": query_states.detach().float().cpu(),
-                "k4": key_states.detach().float().cpu(),
-                "v4": value_states.detach().float().cpu(),
-            }, os.environ["EXL2_TP_DUMP"] + "_single_pre_attn.pt")
-            print("[DUMP] single pre_attn saved", flush=True)
+            if os.environ.get("EXL2_TP_DUMP") and self.layer_idx == 0:
+                torch.save({
+                    "post_norm": post_norm.detach().float().cpu(),
+                    "q4": query_states.detach().float().cpu(),
+                    "k4": key_states.detach().float().cpu(),
+                    "v4": value_states.detach().float().cpu(),
+                }, os.environ["EXL2_TP_DUMP"] + "_single_pre_attn.pt")
+                print("[DUMP] single pre_attn saved", flush=True)
 
-        # Attention
+            # Attention
 
-        attn_output = attn_func(
-            batch_size,
-            q_len,
-            query_states,
-            key_states,
-            value_states,
-            attn_params,
-            cfg,
-            not attn_params.non_causal_attn
-        )
+            attn_output = attn_func(
+                batch_size,
+                q_len,
+                query_states,
+                key_states,
+                value_states,
+                attn_params,
+                cfg,
+                not attn_params.non_causal_attn
+            )
 
 
         if os.environ.get("EXL2_TP_DUMP") and self.layer_idx == 0:
