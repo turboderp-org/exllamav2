@@ -182,6 +182,10 @@ class DFlashDrafter:
         # gathered from the workers there). None until then.
         self.head = None
         self.head_padding = 0
+        self._head_mode = "fp16"
+        self._head_q = None
+        self._head_s = None
+        self._head_group = 0
 
         # Draft KV cache (per-layer K/V, position-indexed, page-aligned depth).
         # Allocated by alloc_kv at enable time with a clean allocator. Row-indexed
@@ -442,30 +446,123 @@ class DFlashDrafter:
                 from exllamav2.weight_quant import dequant_q6
                 q, s, g = e
                 n = q.shape[0]
-                out = torch.empty((x.shape[0], n), dtype=torch.half, device=x.device)
+                # x may be 3-D (1, q_len, hidden) in the parallel block pass --
+                # flatten to 2-D for the block-dequant GEMM, restore the lead dims.
+                shp = x.shape
+                xf = x.reshape(-1, shp[-1])
+                out = torch.empty((xf.shape[0], n), dtype=torch.half, device=x.device)
                 blk = 2048
                 for i in range(0, n, blk):
                     j = min(i + blk, n)
                     wb = dequant_q6(q[i:j], s[i:j], g)
-                    out[:, i:j] = x @ wb.t()
+                    out[:, i:j] = xf @ wb.t()
                     del wb
-                return out
+                return out.view(*shp[:-1], n)
         return x @ w.t()
 
     def set_head(self, weight: torch.Tensor, padding: int):
-        """Full target lm_head (vocab, hidden) fp16 + tail padding row count.
-        Supplied by TPProcessGroup.enable_mtp (gathered vocab shards)."""
-        self.head = weight.to(self.dev, dtype = torch.half).contiguous()
+        """Full target lm_head (vocab, hidden) + tail padding row count. Supplied
+        by TPProcessGroup.enable_mtp (gathered vocab shards). Honors head_weights
+        (EXL2_HEAD_WEIGHTS): int8/q6/int4 keep a packed weight-only copy (~half /
+        ~62% / ~quarter VRAM) instead of fp16 -- the fp16 full head was a master
+        GPU OOM source at B>1. The sparse head rebuilds from dequantized rows."""
+        from exllamav2.weight_quant import (resolve_weight_mode, quantize_int8,
+            quantize_q6, quantize_int4, int8_group_for, q6_group_for, int4_group_for)
         self.head_padding = int(padding)
+        w = weight.to(self.dev, dtype = torch.half).contiguous()
+        _hmode = resolve_weight_mode("EXL2_HEAD_WEIGHTS", "EXL2_HEAD_INT8")
+        K = w.shape[1]
+        self._head_mode = "fp16"
+        self._head_q = None
+        self._head_s = None
+        self._head_group = 0
+        if _hmode == "int8" and int8_group_for(K):
+            self._head_group = int8_group_for(K)
+            self._head_q, self._head_s = quantize_int8(w, self._head_group)
+            self._head_mode = "int8"
+        elif _hmode == "q6" and q6_group_for(K):
+            self._head_group = q6_group_for(K)
+            self._head_q, self._head_s = quantize_q6(w, self._head_group)
+            self._head_mode = "q6"
+        elif _hmode == "int4" and int4_group_for(K):
+            self._head_group = int4_group_for(K)
+            self._head_q, self._head_s = quantize_int4(w, self._head_group)
+            self._head_mode = "int4"
+        if self._head_mode == "fp16":
+            self.head = w
+        else:
+            self.head = None
+            _mb = (self._head_q.numel() + self._head_s.numel() * 2) / 2**20
+            print(f"[dflash] full head {_hmode} weight-only ({_mb:.0f} MiB vs fp16 "
+                  f"{w.numel() * 2 / 2**20:.0f} MiB)", flush = True)
+            del w
         if self.sparse_head_columns > 0:
             from exllamav2.sparse_head import SparseHead, stats_key_for
             from exllamav2.weight_quant import resolve_sparse_weight_mode
             _smode = resolve_sparse_weight_mode(getattr(self, "_w_mode", "fp16"))
-            self.sparse = SparseHead(
-                self.head, self.sparse_head_columns,
-                stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
-                self.vocab_size, self.dev,
-                int8=(_smode == "int8"), int4=(_smode == "int4"), q6=(_smode == "q6"))
+            _skw = dict(int8=(_smode == "int8"), int4=(_smode == "int4"), q6=(_smode == "q6"))
+            _skey = stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size)
+            if self._head_mode == "fp16":
+                self.sparse = SparseHead(
+                    self.head, self.sparse_head_columns, _skey,
+                    self.vocab_size, self.dev, **_skw)
+            else:
+                # Quantized full head: provider mode (no fp16 copy). Rebuild fetches
+                # dequantized rows; the probe uses the quantized serving GEMM.
+                self.sparse = SparseHead(
+                    None, self.sparse_head_columns, _skey,
+                    self.vocab_size, self.dev,
+                    full_logits_fn=self._head_logits, full_rows_fn=self._head_rows,
+                    **_skw)
+
+    def _head_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Dense draft logits over the full head (fp16 or weight-only quantized)."""
+        from exllamav2.ext import exllamav2_ext as ext_c
+        shp = x.shape
+        if self._head_mode == "fp16":
+            return x @ self.head.t()
+        xf = x.reshape(-1, shp[-1]).contiguous()
+        if self._head_mode == "int8":
+            out = ext_c.mtp_int8_gemm(xf, self._head_q, self._head_s, self._head_group)
+        elif self._head_mode == "q6":
+            out = ext_c.mtp_q6_gemm(xf, self._head_q, self._head_s, self._head_group)
+        else:
+            out = ext_c.mtp_int4_gemm(xf, self._head_q, self._head_s, self._head_group)
+        return out.view(*shp[:-1], self._head_q.shape[0])
+
+    def _head_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        """Dequantized full-head rows for the sparse-head rebuild (cold path)."""
+        from exllamav2.weight_quant import dequant_int8, dequant_q6, dequant_int4
+        ids = ids.to(self._head_q.device)
+        q, s = self._head_q[ids], self._head_s[ids]
+        if self._head_mode == "int8":
+            return dequant_int8(q, s, self._head_group)
+        if self._head_mode == "q6":
+            return dequant_q6(q, s, self._head_group)
+        return dequant_int4(q, s, self._head_group)
+
+    # ------------------------------------------------------------------ INT8 draft KV helpers
+
+    def _kv_quant_store(self, li, k, v, p0, rows):
+        """Quantize k/v (rows, nkv, hd) fp16 to per-(token,head) INT8 + fp16 scale
+        and store into the current row at [p0, p0+rows)."""
+        r = self._cur_row
+        ks = k.abs().amax(dim = -1, keepdim = True).clamp_min(1e-8) / 127.0
+        vs = v.abs().amax(dim = -1, keepdim = True).clamp_min(1e-8) / 127.0
+        self._k_store[li][r, p0:p0 + rows].copy_(torch.round(k / ks).clamp_(-127, 127).to(torch.int8))
+        self._v_store[li][r, p0:p0 + rows].copy_(torch.round(v / vs).clamp_(-127, 127).to(torch.int8))
+        self._k_scale[li][r, p0:p0 + rows].copy_(ks)
+        self._v_scale[li][r, p0:p0 + rows].copy_(vs)
+
+    def _kv_deq_pages(self, li, n):
+        """Dequant the current row's used prefix [0, n) into the shared transient
+        fp16 buffers; return FlashInfer page views (reads fp16 pages)."""
+        r = self._cur_row
+        self._kv_deq_k[:n].copy_(self._k_store[li][r, :n].half() * self._k_scale[li][r, :n])
+        self._kv_deq_v[:n].copy_(self._v_store[li][r, :n].half() * self._v_scale[li][r, :n])
+        nkv, hd = self.num_kv_heads, self.head_dim
+        return (self._kv_deq_k.view(-1, _PAGE, nkv, hd),
+                self._kv_deq_v.view(-1, _PAGE, nkv, hd))
 
     # ------------------------------------------------------------------ KV cache / rope
 
@@ -489,11 +586,24 @@ class DFlashDrafter:
         self._ctx_len = [0] * self.max_batch
         self._last_aux_store = [None] * self.max_batch
         nkv, hd = self.num_kv_heads, self.head_dim
+        # INT8-primary draft KV (mtp_kv_cache: int8 -> EXL2_EAGLE_KV): per-(token,
+        # head) symmetric INT8 + fp16 scale halves the persistent draft KV (the
+        # master GPU OOM source at B>1). Attention dequantizes the used prefix into
+        # a shared transient fp16 buffer (FlashInfer reads fp16 pages).
+        self._kv_int8 = os.environ.get("EXL2_EAGLE_KV", "").strip().lower() == "int8"
         with torch.inference_mode(False):
-            self._k_store = [torch.zeros((self.max_batch, depth, nkv, hd), dtype = torch.half, device = self.dev)
+            _kdt = torch.int8 if self._kv_int8 else torch.half
+            self._k_store = [torch.zeros((self.max_batch, depth, nkv, hd), dtype = _kdt, device = self.dev)
                              for _ in range(self.num_hidden_layers)]
-            self._v_store = [torch.zeros((self.max_batch, depth, nkv, hd), dtype = torch.half, device = self.dev)
+            self._v_store = [torch.zeros((self.max_batch, depth, nkv, hd), dtype = _kdt, device = self.dev)
                              for _ in range(self.num_hidden_layers)]
+            if self._kv_int8:
+                self._k_scale = [torch.zeros((self.max_batch, depth, nkv, 1), dtype = torch.half, device = self.dev)
+                                 for _ in range(self.num_hidden_layers)]
+                self._v_scale = [torch.zeros((self.max_batch, depth, nkv, 1), dtype = torch.half, device = self.dev)
+                                 for _ in range(self.num_hidden_layers)]
+                self._kv_deq_k = torch.zeros((depth, nkv, hd), dtype = torch.half, device = self.dev)
+                self._kv_deq_v = torch.zeros((depth, nkv, hd), dtype = torch.half, device = self.dev)
             # RoPE tables: own theta (1e6) and head_dim (128), NEOX style,
             # (1, 1, maxpos, hd) fp16 -- the ext_c.rope_ table contract.
             maxpos = depth + _PAGE
@@ -505,9 +615,16 @@ class DFlashDrafter:
             self._sin = emb.sin()[None, None].half()
             self._cos = emb.cos()[None, None].half()
             self._rope_maxpos = maxpos
-        mb = depth * nkv * hd * 2 * 2 * self.num_hidden_layers * self.max_batch / 2**20
+        if self._kv_int8:
+            mb = (depth * nkv * hd * 2 * self.num_hidden_layers * self.max_batch  # int8 K/V
+                  + depth * nkv * 2 * 2 * self.num_hidden_layers * self.max_batch  # fp16 scales
+                  + depth * nkv * hd * 2 * 2) / 2**20                              # shared deq bufs
+            _klabel = "int8+fp16 scales"
+        else:
+            mb = depth * nkv * hd * 2 * 2 * self.num_hidden_layers * self.max_batch / 2**20
+            _klabel = "fp16"
         print(f"[dflash] draft KV cache: {self.num_hidden_layers} layers x "
-              f"{self.max_batch} rows x {depth} tokens x {nkv} heads x {hd} dim fp16 "
+              f"{self.max_batch} rows x {depth} tokens x {nkv} heads x {hd} dim {_klabel} "
               f"= {mb:.0f} MiB on cuda:{self.device}", flush = True)
 
     def _rope(self, x: torch.Tensor, pos: int, num_heads: int):
@@ -561,8 +678,11 @@ class DFlashDrafter:
                 k = kv[:, li, 0].contiguous()
                 _head_rmsnorm(k, self.layers[li].k_norm, self.rms_norm_eps)
                 self._rope(k.view(1, e - s, nkv, hd), p0 + s, nkv)
-                self.k_cache[li][p0 + s : p0 + e].copy_(k)
-                self.v_cache[li][p0 + s : p0 + e].copy_(kv[:, li, 1])
+                if self._kv_int8:
+                    self._kv_quant_store(li, k, kv[:, li, 1], p0 + s, e - s)
+                else:
+                    self.k_cache[li][p0 + s : p0 + e].copy_(k)
+                    self.v_cache[li][p0 + s : p0 + e].copy_(kv[:, li, 1])
         self.ctx_len = p0 + rows
         # CPU invariant: the mode-A re-feed cats this row with the verify aux,
         # which always arrives on CPU from the pipe boundary (dflash3.txt:
@@ -618,9 +738,52 @@ class DFlashDrafter:
         for li in range(self.num_hidden_layers):
             self._k_store[li][dst, :n].copy_(self._k_store[li][src, :n])
             self._v_store[li][dst, :n].copy_(self._v_store[li][src, :n])
+            if self._kv_int8:
+                self._k_scale[li][dst, :n].copy_(self._k_scale[li][src, :n])
+                self._v_scale[li][dst, :n].copy_(self._v_scale[li][src, :n])
         self._ctx_len[dst] = min(n, self._ctx_len[src])
         self._last_aux_store[dst] = (self._last_aux_store[src].clone()
                                      if self._last_aux_store[src] is not None else None)
+
+    def export_row(self, row: int):
+        """Cold-tier offload: D2H this row's aux-fed draft context [0, ctx_len)
+        (per-layer K/V + int8 scales + the mode-A anchor aux row). Master-local
+        (the drafter runs on the master alone), travels in the bundle's master
+        payload like the built-in MTP row. Returns None when the row is empty."""
+        n = int(self._ctx_len[row])
+        if n <= 0 or self._k_store is None:
+            return None
+        out = {
+            "ctx_len": n,
+            "k": [self._k_store[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)],
+            "v": [self._v_store[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)],
+            "last_aux": (self._last_aux_store[row].clone()
+                         if self._last_aux_store[row] is not None else None),
+        }
+        if self._kv_int8:
+            out["ks"] = [self._k_scale[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+            out["vs"] = [self._v_scale[li][row, :n].detach().cpu() for li in range(self.num_hidden_layers)]
+        return out
+
+    def import_row(self, row: int, bundle, p: int):
+        """Cold-tier restore: H2D a exported draft context into this row at
+        position p (partial prefixes trim to p). Mirrors clone_context_row."""
+        if bundle is None or self._k_store is None:
+            self._ctx_len[row] = 0
+            self._last_aux_store[row] = None
+            return
+        n = min(int(p), int(bundle["ctx_len"]))
+        for li in range(self.num_hidden_layers):
+            self._k_store[li][row, :n].copy_(bundle["k"][li][:n].to(self.dev, non_blocking=True))
+            self._v_store[li][row, :n].copy_(bundle["v"][li][:n].to(self.dev, non_blocking=True))
+            if self._kv_int8:
+                self._k_scale[li][row, :n].copy_(bundle["ks"][li][:n].to(self.dev, non_blocking=True))
+                self._v_scale[li][row, :n].copy_(bundle["vs"][li][:n].to(self.dev, non_blocking=True))
+        self._ctx_len[row] = n
+        if n >= int(bundle["ctx_len"]) and bundle.get("last_aux") is not None:
+            self._last_aux_store[row] = bundle["last_aux"].clone()
+        else:
+            self._last_aux_store[row] = None
 
     def gather_target_batch(self, rows):
         # DFlash conditions on aux-fed context KV, not a target-KV gather. No-op;
@@ -792,10 +955,14 @@ class DFlashDrafter:
             _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
             self._rope(k, pos, nkv)
             v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
-            self.k_cache[li][pos : pos + q_len].copy_(k.view(q_len, nkv, hd))
-            self.v_cache[li][pos : pos + q_len].copy_(v.view(q_len, nkv, hd))
-            k_pages = self.k_cache[li].view(-1, _PAGE, nkv, hd)
-            v_pages = self.v_cache[li].view(-1, _PAGE, nkv, hd)
+            if self._kv_int8:
+                self._kv_quant_store(li, k.view(q_len, nkv, hd), v.view(q_len, nkv, hd), pos, q_len)
+                k_pages, v_pages = self._kv_deq_pages(li, pos + q_len)
+            else:
+                self.k_cache[li][pos : pos + q_len].copy_(k.view(q_len, nkv, hd))
+                self.v_cache[li][pos : pos + q_len].copy_(v.view(q_len, nkv, hd))
+                k_pages = self.k_cache[li].view(-1, _PAGE, nkv, hd)
+                v_pages = self.v_cache[li].view(-1, _PAGE, nkv, hd)
             out = self._wrap_swa.run(q.view(q_len, nq, hd), (k_pages, v_pages))
             a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
             a = self._conv_finish(a, attn_dyn, self.attn_conv_base[li], q_len)
@@ -845,7 +1012,7 @@ class DFlashDrafter:
         ``pos`` is the ANCHOR's absolute position; the mask queries sit at
         pos+1 .. pos+window and their argmax logits are the drafted tokens.
         """
-        assert self.k_cache is not None and self.head is not None, \
+        assert self.k_cache is not None and (self.head is not None or self._head_q is not None), \
             "DFlash drafter not enabled (alloc_kv/set_head)"
         assert pos in (self.ctx_len, self.ctx_len - 1), \
             f"DFlash anchor position {pos} vs ctx_len {self.ctx_len}"
@@ -906,7 +1073,7 @@ class DFlashDrafter:
             # excludes padding rows, so neither post-processing step is needed.
             logits = self.sparse.logits(x)            # (1, q_len, columns)
         else:
-            logits = self._mm(x, self.head)           # (1, q_len, vocab)
+            logits = self._head_logits(x)             # (1, q_len, vocab)
             # DFlash2: the draft is trained against the target's transformed logits
             # (output_multiplier then softcap); apply both before the selector walk.
             if self.output_multiplier != 1.0:
@@ -946,6 +1113,8 @@ class DFlashDrafter:
         n += self.fused_kv.numel()
         if self.head is not None:
             n += self.head.numel()
+        elif self._head_q is not None:
+            n += self._head_q.numel() // 2 + self._head_s.numel()
         for L in self.layers:
             for v in vars(L).values():
                 if torch.is_tensor(v):

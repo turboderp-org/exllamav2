@@ -4924,6 +4924,20 @@ class TPProcessGroup:
             if builtin is not None:
                 builtin_bytes = sum(t.numel() * t.element_size()
                                     for t in builtin.values() if torch.is_tensor(t))
+        # DFlash: the drafter's aux-fed draft context row travels with the lineage
+        # (master-local, like the built-in row). Packing it lets a cold restore
+        # resume drafting WITHOUT a full re-prefill to rebuild the aux context.
+        dflash = None
+        dflash_bytes = 0
+        if d is not None and getattr(d, "is_dflash", False):
+            dflash = d.export_row(row)
+            if dflash is not None:
+                dflash_bytes = sum(t.numel() * t.element_size()
+                                   for t in dflash.values() if torch.is_tensor(t))
+                dflash_bytes += sum(t.numel() * t.element_size()
+                                    for lst in (dflash.get("k", []), dflash.get("v", []),
+                                                dflash.get("ks", []), dflash.get("vs", []))
+                                    for t in lst)
         return {
             "entry_id": entry_id,
             "ranks": metas,
@@ -4936,8 +4950,9 @@ class TPProcessGroup:
             "local_gdn": local_gdn,
             "shadow": shadow,
             "builtin": builtin,
+            "dflash": dflash,
             "bytes": nbytes + snap_bytes + local_snap_bytes + local_gdn_bytes
-                     + shadow_bytes + builtin_bytes,
+                     + shadow_bytes + builtin_bytes + dflash_bytes,
         }
 
     @_fanout_drain
@@ -4984,6 +4999,8 @@ class TPProcessGroup:
         d = getattr(self, "mtp_drafter", None)
         if d is not None and getattr(d, "is_builtin", False):
             d.import_row(row, bundle.get("builtin"), p)
+        if d is not None and getattr(d, "is_dflash", False):
+            d.import_row(row, bundle.get("dflash"), p)
         for device, w in sorted(self.workers.items()):
             w.recv()
         return True
@@ -5010,6 +5027,7 @@ class TPProcessGroup:
         bundle["local_gdn"] = None
         bundle["shadow"] = None
         bundle["builtin"] = None
+        bundle["dflash"] = None
 
     # ------------------------------------------------------------------ disk tier
 
@@ -5035,6 +5053,7 @@ class TPProcessGroup:
                 "local_gdn": bundle.get("local_gdn"),
                 "shadow": bundle.get("shadow"),
                 "builtin": bundle.get("builtin"),
+                "dflash": bundle.get("dflash"),
                 "pos": bundle["pos"], "wb": bundle["wb"],
                 "lora_id": bundle.get("lora_id", 0),
             }
@@ -5073,6 +5092,7 @@ class TPProcessGroup:
                 "pos": p["pos"], "wb": p["wb"], "lora_id": p.get("lora_id", 0),
                 "local_snap": p.get("local_snap"), "local_gdn": p.get("local_gdn"),
                 "shadow": p.get("shadow"), "builtin": p.get("builtin"),
+                "dflash": p.get("dflash"),
                 "bytes": rec["bytes"],
             }
         except Exception:
