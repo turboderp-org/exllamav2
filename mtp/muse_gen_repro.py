@@ -58,7 +58,11 @@ def main():
         drv.begin(ids, logits, state, aux=aux, aux_p0=0)
         print("[repro] after begin: cache.cur=%d drafter.ctx_len=%d expected_pos=%d"
               % (pg.cache.current_seq_len, drafter.ctx_len, drv.expected_pos), flush=True)
-        out = [drv.step() for _ in range(16)]
+        out = [drv.step() for _ in range(64)]
+        st = drv.stats()
+        print("[repro] MTP stats: rounds=%s acc/round=%s emit/round=%s"
+              % (st.get("rounds"), st.get("acc_per_round"),
+                 st.get("emitted_per_round")), flush=True)
         print("[repro] MTP OK:", tok.decode(torch.tensor([out]))[0], flush=True)
     else:
         logits = pg.forward(ids, 0, n, 1, True)

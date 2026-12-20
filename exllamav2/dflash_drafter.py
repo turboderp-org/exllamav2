@@ -184,12 +184,18 @@ class DFlashDrafter:
         self.head_padding = 0
 
         # Draft KV cache (per-layer K/V, position-indexed, page-aligned depth).
-        # Allocated by alloc_kv at enable time with a clean allocator.
-        self.k_cache = None      # list of (depth, nkv, hd) fp16
-        self.v_cache = None
+        # Allocated by alloc_kv at enable time with a clean allocator. Row-indexed
+        # for the batch driver: _k_store[li] is (max_batch, depth, nkv, hd); the
+        # k_cache/v_cache/ctx_len/_last_aux properties view the CURRENT row
+        # (_cur_row), so the proven scalar methods run unchanged per row. The
+        # scalar driver always uses row 0; draft_window_batch swaps rows.
+        self._k_store = None     # list of (max_batch, depth, nkv, hd) fp16
+        self._v_store = None
+        self.max_batch = 1
+        self._cur_row = 0
         self.depth = 0
-        self.ctx_len = 0         # committed context length (== target cache pos)
-        self._last_aux = None    # (1, 6*hidden) CPU aux row of token ctx_len-1
+        self._ctx_len = [0]      # per-row committed context length (== target pos)
+        self._last_aux_store = [None]  # per-row (1, n_features*hidden) CPU aux row
 
         # RoPE tables (own theta/hd, NEOX), built in alloc_kv.
         self._sin = None
@@ -199,6 +205,42 @@ class DFlashDrafter:
         # FlashInfer prefill wrappers (eager; one per layer geometry).
         self._wrap_swa = None
         self._wrap_full = None
+
+    # ------------------------------------------------------------------ row views
+    # The scalar methods read self.k_cache[li] / self.ctx_len / self._last_aux.
+    # These properties view the current row so the same code serves every batch
+    # row; _set_row swaps the active row (scalar driver stays on row 0).
+
+    @property
+    def k_cache(self):
+        if self._k_store is None:
+            return None
+        return [t[self._cur_row] for t in self._k_store]
+
+    @property
+    def v_cache(self):
+        if self._v_store is None:
+            return None
+        return [t[self._cur_row] for t in self._v_store]
+
+    @property
+    def ctx_len(self):
+        return self._ctx_len[self._cur_row]
+
+    @ctx_len.setter
+    def ctx_len(self, v):
+        self._ctx_len[self._cur_row] = int(v)
+
+    @property
+    def _last_aux(self):
+        return self._last_aux_store[self._cur_row]
+
+    @_last_aux.setter
+    def _last_aux(self, v):
+        self._last_aux_store[self._cur_row] = v
+
+    def _set_row(self, r: int):
+        self._cur_row = int(r)
 
     # ------------------------------------------------------------------ config
 
@@ -427,7 +469,7 @@ class DFlashDrafter:
 
     # ------------------------------------------------------------------ KV cache / rope
 
-    def alloc_kv(self, max_seq_len: int):
+    def alloc_kv(self, max_seq_len: int, max_batch: int = 1):
         """Allocate the position-indexed draft KV cache (all layers, full depth).
 
         Like vLLM's DFlash KV spec, the sliding layers keep FULL-depth context
@@ -439,15 +481,19 @@ class DFlashDrafter:
         loader's InferenceMode but the job thread mutates these buffers in
         place outside it (the _alloc_mtp_kv contract).
         """
-        assert self.k_cache is None, "alloc_kv called twice"
+        assert self._k_store is None, "alloc_kv called twice"
         depth = ((max_seq_len + self.block_size + _PAGE - 1) // _PAGE) * _PAGE
         self.depth = depth
+        self.max_batch = max(1, int(max_batch))
+        self._cur_row = 0
+        self._ctx_len = [0] * self.max_batch
+        self._last_aux_store = [None] * self.max_batch
         nkv, hd = self.num_kv_heads, self.head_dim
         with torch.inference_mode(False):
-            self.k_cache = [torch.zeros((depth, nkv, hd), dtype = torch.half, device = self.dev)
-                            for _ in range(self.num_hidden_layers)]
-            self.v_cache = [torch.zeros((depth, nkv, hd), dtype = torch.half, device = self.dev)
-                            for _ in range(self.num_hidden_layers)]
+            self._k_store = [torch.zeros((self.max_batch, depth, nkv, hd), dtype = torch.half, device = self.dev)
+                             for _ in range(self.num_hidden_layers)]
+            self._v_store = [torch.zeros((self.max_batch, depth, nkv, hd), dtype = torch.half, device = self.dev)
+                             for _ in range(self.num_hidden_layers)]
             # RoPE tables: own theta (1e6) and head_dim (128), NEOX style,
             # (1, 1, maxpos, hd) fp16 -- the ext_c.rope_ table contract.
             maxpos = depth + _PAGE
@@ -459,12 +505,10 @@ class DFlashDrafter:
             self._sin = emb.sin()[None, None].half()
             self._cos = emb.cos()[None, None].half()
             self._rope_maxpos = maxpos
-        self.ctx_len = 0
-        self._last_aux = None
-        mb = depth * nkv * hd * 2 * 2 * self.num_hidden_layers / 2**20
+        mb = depth * nkv * hd * 2 * 2 * self.num_hidden_layers * self.max_batch / 2**20
         print(f"[dflash] draft KV cache: {self.num_hidden_layers} layers x "
-              f"{depth} tokens x {nkv} heads x {hd} dim fp16 = {mb:.0f} MiB "
-              f"on cuda:{self.device}", flush = True)
+              f"{self.max_batch} rows x {depth} tokens x {nkv} heads x {hd} dim fp16 "
+              f"= {mb:.0f} MiB on cuda:{self.device}", flush = True)
 
     def _rope(self, x: torch.Tensor, pos: int, num_heads: int):
         """In-place NEOX RoPE. x (1, rows, heads, hd); token i gets position pos+i
@@ -543,6 +587,71 @@ class DFlashDrafter:
                 "DFlash mode-A feed needs the anchor aux row (heal re-commit)"
             self.feed_context(torch.cat([self._last_aux, vaux[:m_acc]], dim = 0),
                               pos - 1)
+
+    # ------------------------------------------------------------------ per-row / batch
+    # The batch driver (MTPMPBatchDriver) arms/feeds/drafts each cache row. These
+    # swap the active row view and reuse the proven scalar methods. Mode B: the
+    # anchor is the row's pending bonus at its frontier pos (== ctx_len).
+
+    def feed_context_row(self, r: int, aux: torch.Tensor, p0: int):
+        self._set_row(r)
+        self.feed_context(aux, p0)
+
+    def feed_verify_row(self, r: int, vaux, m_acc: int, pos: int, mode_b: bool):
+        self._set_row(r)
+        self.feed_verify(vaux, m_acc, pos, mode_b)
+
+    def trim_row(self, r: int, n: int):
+        self._set_row(r)
+        self.trim(n)
+
+    def reset_row(self, r: int):
+        self._set_row(r)
+        self.reset()
+
+    def clone_context_row(self, src: int, dst: int, n: int):
+        """Cross-slot prompt-cache clone: copy src row's draft context [0, n) to
+        dst (the target KV is cloned separately by clone_row)."""
+        if src == dst:
+            self.trim_row(dst, n)
+            return
+        for li in range(self.num_hidden_layers):
+            self._k_store[li][dst, :n].copy_(self._k_store[li][src, :n])
+            self._v_store[li][dst, :n].copy_(self._v_store[li][src, :n])
+        self._ctx_len[dst] = min(n, self._ctx_len[src])
+        self._last_aux_store[dst] = (self._last_aux_store[src].clone()
+                                     if self._last_aux_store[src] is not None else None)
+
+    def gather_target_batch(self, rows):
+        # DFlash conditions on aux-fed context KV, not a target-KV gather. No-op;
+        # record the active rows for draft_window_batch.
+        self._b_rows = list(rows)
+
+    def draft_window_batch(self, base_tok, base_state, pos, window=None):
+        """(B, window) CPU drafts. Per-row mode-B draft window (anchor = pending
+        bonus at the row frontier). Rows draft sequentially against their own
+        context KV / FlashInfer plan -- correct at any B (B==1 is the scalar path)."""
+        rows = getattr(self, "_b_rows", None) or list(range(base_tok.shape[0]))
+        window = self.num_draft_tokens if window is None else int(window)
+        out = []
+        for bi, r in enumerate(rows):
+            self._set_row(r)
+            d, _ = self.draft_window(base_tok[bi:bi + 1], None, int(pos[bi]), window)
+            out.append(d)
+        self._set_row(0)
+        return torch.cat(out, dim=0)
+
+    def feed_verify_batch(self, rows, vaux, m_acc_list, pos_list, mode_b=True):
+        """Post-acceptance aux feed for every row. vaux is (B, W+1, feat) (the
+        batched verify's aux rows); row bi feeds its accepted prefix."""
+        if os.environ.get("EXL2_DFLASH_BATCH_DBG") == "1":
+            print(f"[dfb] vaux.shape={tuple(vaux.shape)} "
+                  f"expected_feat={len(self.target_layer_ids) * self.hidden_size} "
+                  f"m_acc={m_acc_list} pos={pos_list}", flush=True)
+        for bi, r in enumerate(rows):
+            self._set_row(r)
+            self.feed_verify(vaux[bi], int(m_acc_list[bi]), int(pos_list[bi]), mode_b)
+        self._set_row(0)
 
     # ------------------------------------------------------------------ FlashInfer
 

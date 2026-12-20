@@ -2145,8 +2145,9 @@ def _worker_forward_prefill_batch(ctx, input_ids, seq_lens, window_begs, row_map
     return out
 
 
-def _worker_forward_state_row(ctx, row, input_ids, last_id_only):
-    """Solo decode-shaped forward on one row returning (logits, last_state) on rank 0.
+def _worker_forward_state_row(ctx, row, input_ids, last_id_only, return_row_aux = False):
+    """Solo decode-shaped forward on one row returning (logits, last_state) on rank 0
+    (or (logits, last_state, aux) when return_row_aux -- DFlash forced-token feed).
     Eager (use_graphs=False): the heal/recommit path must not capture row-view graphs
     that would thrash the batched graphs' cache identity."""
     model = ctx["model"]
@@ -2159,11 +2160,16 @@ def _worker_forward_state_row(ctx, row, input_ids, last_id_only):
               % (row, input_ids.shape[-1], cache.seq_lens[row], cache.window_begs[row], dev))
     r = model.forward(input_ids, cache = cache.row_view(row),
                       last_id_only = last_id_only, return_last_state = True,
+                      return_row_aux = return_row_aux,
                       cpu_logits = True, use_graphs = False)
     _cd.crumb("state-row:end", "row=%s qlen=%s" % (row, input_ids.shape[-1]))
     if ctx["rank"] != 0:
         return None
     if isinstance(r, tuple):
+        # DFlash aux: drop the batch dim so feed_context sees (rows, feat), matching
+        # the scalar forward_state path (_worker_forward_state's aux[0]).
+        if return_row_aux and len(r) == 3 and r[2] is not None and r[2].dim() == 3:
+            r = (r[0], r[1], r[2][0])
         return r
     return (r, None)
 
@@ -2680,7 +2686,6 @@ class TPProcessGroup:
         """DFlash wiring: aux taps on every rank, the full lm_head copy (vocab
         shards gathered), the drafter's KV allocation, and load-time warmup of
         the aux path + the drafter's FlashInfer prefill kernels."""
-        assert self.max_batch == 1, "DFlash currently requires max_batch_size 1"
         # Aux taps: decoder layer L's output is the residual BEFORE the first
         # module of layer L+1 runs. Derive the indices from the module keys --
         # Gemma-4 uses THREE modules per layer (attn, mlp, layer_scalar), so a
@@ -2715,7 +2720,8 @@ class TPProcessGroup:
 
         # Draft KV at LOAD time with a clean allocator (the _alloc_mtp_kv lesson:
         # lazy allocation after a long prefill OOMs on a fragmented allocator).
-        drafter.alloc_kv(self.max_seq_len)
+        # Row-indexed for the batch driver (one draft context per cache row).
+        drafter.alloc_kv(self.max_seq_len, max_batch=self.max_batch)
         self._mtp_kv = None   # DFlash keeps no MTP gather shadow
         if os.environ.get("EXL2_VRAM_TRACE", "1") != "0":
             self._vram_breakdown()
@@ -4433,12 +4439,14 @@ class TPProcessGroup:
         return out
 
     @_fanout_drain
-    def forward_state_row(self, row, input_ids, last_id_only = True):
+    def forward_state_row(self, row, input_ids, last_id_only = True, return_row_aux = False):
         """Solo decode-shaped forward on one row returning (logits, last_state) — the
-        MTP heal / recommit path. Eager on every rank (no row-view graph captures)."""
+        MTP heal / recommit path. Eager on every rank (no row-view graph captures).
+        return_row_aux (DFlash): also returns the per-row aux taps (3-tuple)."""
         for device, w in sorted(self.workers.items()):
-            w.send("forward-state-row", (row, input_ids, last_id_only))
-        out = _worker_forward_state_row(self.master_ctx, row, input_ids, last_id_only)
+            w.send("forward-state-row", (row, input_ids, last_id_only, return_row_aux))
+        out = _worker_forward_state_row(self.master_ctx, row, input_ids, last_id_only,
+                                        return_row_aux)
         for device, w in sorted(self.workers.items()):
             w.recv()
         return out

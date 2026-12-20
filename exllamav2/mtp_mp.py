@@ -945,7 +945,7 @@ class MTPMPBatchDriver:
     def begin_row(self, r: int, prompt_ids: torch.Tensor, logits, state,
                   settings=None, tokenizer=None, seq_ids=None, ban_tokens=None,
                   full_states=None, prefill_start: int = 0, filters=None,
-                  top_k: int = 0):
+                  top_k: int = 0, aux=None, aux_p0: int = 0):
         """Arm row r after its prefill. ``logits``/``state`` are the prefill's last-row
         outputs (None forces the heal recommit). The first bonus is decided here and
         queued for emission; its KV is committed by the first verify round (mode B).
@@ -963,6 +963,10 @@ class MTPMPBatchDriver:
         if full_states is not None and hasattr(self.drafter, "prefill_target_row"):
             self.drafter.prefill_target_row(r, prompt_ids[:, prefill_start:],
                                             full_states.float().cpu(), prefill_start)
+        # DFlash: the prefill aux taps become this row's draft context KV. aux
+        # covers only the tokens prefilled THIS job, at absolute position aux_p0.
+        if getattr(self.drafter, "is_dflash", False) and aux is not None:
+            self.drafter.feed_context_row(r, aux, aux_p0)
         # Sparse draft head: count the prompt's tokens and rebuild the subset at this
         # job boundary (never mid-round). A changed subset invalidates the captured
         # batch draft graphs; they recapture lazily on the next round. Other active
@@ -1182,8 +1186,17 @@ class MTPMPBatchDriver:
         assert 1 <= p <= len(row["tokens"]), "batch MTP recommit: invalid position"
         base = row["tokens"][p - 1]
         self.pg.mtp_set_seq_len_row(r, p - 1)
-        bl, st = self.pg.forward_state_row(
-            r, torch.tensor([[base]], dtype=torch.long), last_id_only=True)
+        if getattr(self.drafter, "is_dflash", False):
+            # DFlash: trim the draft context to the rewind point and re-feed the
+            # base token's aux row (its target KV is rewritten by the solo forward).
+            self.drafter.trim_row(r, p - 1)
+            bl, st, fa = self.pg.forward_state_row(
+                r, torch.tensor([[base]], dtype=torch.long), last_id_only=True,
+                return_row_aux=True)
+            self.drafter.feed_context_row(r, fa, p - 1)
+        else:
+            bl, st = self.pg.forward_state_row(
+                r, torch.tensor([[base]], dtype=torch.long), last_id_only=True)
         bl = bl.float().cpu()
         st = st.float().cpu()
         filters = row.get("filters")
@@ -1245,8 +1258,16 @@ class MTPMPBatchDriver:
             b = row["budget"]
             p = pg.cache.seq_lens[r]
             tid = int(b._next_forced(torch.device("cpu")).view(-1)[0])
-            bl, st = pg.forward_state_row(
-                r, torch.tensor([[tid]], dtype=torch.long), last_id_only=True)
+            if getattr(self.drafter, "is_dflash", False):
+                # DFlash: the forced token's aux taps feed the draft context KV at
+                # its position p (the target KV advances via the solo forward).
+                bl, st, fa = pg.forward_state_row(
+                    r, torch.tensor([[tid]], dtype=torch.long), last_id_only=True,
+                    return_row_aux=True)
+                self.drafter.feed_context_row(r, fa, p)
+            else:
+                bl, st = pg.forward_state_row(
+                    r, torch.tensor([[tid]], dtype=torch.long), last_id_only=True)
             bl = bl.float().cpu()
             st = st.float().cpu()
             row["pending"] = [tid]
@@ -1391,8 +1412,10 @@ class MTPMPBatchDriver:
         # COMMITTED token), query at the bonus's OWN position pos over KV ending at
         # pos-1 (exl3: positions = kv_seqlens) -- the scalar driver's geometry.
         _t = self._time.perf_counter()
-        # Built-in drafters keep their own per-row KV (no target-KV shadow gather).
-        if not getattr(self.drafter, "is_builtin", False):
+        # Built-in drafters keep their own per-row KV (no target-KV shadow gather);
+        # DFlash conditions on aux-fed context KV (no shadow either).
+        if not getattr(self.drafter, "is_builtin", False) \
+                and not getattr(self.drafter, "is_dflash", False):
             pg.gather_kv_mtp_batch(rows)
         self.drafter.gather_target_batch(rows)
         self.t_gather += self._time.perf_counter() - _t
@@ -1412,10 +1435,28 @@ class MTPMPBatchDriver:
         # 1..W write the drafts. vlogits[k] predicts the token after verify row k.
         vids = torch.cat([base_tok, draft], dim=-1)             # (B, W+1)
         _t = self._time.perf_counter()
-        vlogits, vstates = pg.forward_batch(
-            vids, pos, rows, last_id_only=False, graph_verify=True,
-            return_row_states=True)
-        vlogits = vlogits.float().cpu()
+        _dflash = getattr(self.drafter, "is_dflash", False)
+        if _dflash:
+            # DFlash verify: per-row scalar forward returning the AUX taps (the
+            # proven scalar aux path), stacked across rows. DFlash conditions on
+            # aux, not final-norm states -- vstates is a dummy the accept walk
+            # stores but the DFlash draft window ignores.
+            _vl, _va = [], []
+            for bi, r in enumerate(rows):
+                vl_b, va_b = pg.forward(vids[bi:bi + 1].cpu(), pos[bi], W + 1, 1,
+                                        False, graph_verify=True, return_row_aux=True)
+                _vl.append(vl_b.float().cpu())
+                _va.append(va_b)
+            vlogits = torch.cat(_vl, dim=0)                    # (B, W+1, vocab)
+            # aux is (W+1, feat) per row (no batch dim) -> stack to (B, W+1, feat).
+            vaux = torch.stack(_va, dim=0)
+            vstates = torch.zeros(len(rows), W + 1, 1, dtype=torch.float32)
+        else:
+            vlogits, vstates = pg.forward_batch(
+                vids, pos, rows, last_id_only=False, graph_verify=True,
+                return_row_states=True)
+            vlogits = vlogits.float().cpu()
+            vaux = None
         self.t_verify += self._time.perf_counter() - _t
         _va = vlogits.argmax(dim=-1)
         _eq = (draft == _va[:, :W])
@@ -1426,7 +1467,7 @@ class MTPMPBatchDriver:
         # the target argmax. scalar==batch!=target -> verify logits wrong at B>1;
         # scalar==target!=batch -> batch draft compute wrong; all differ -> gather.
         _xc_on = (os.environ.get("EXL2_BATCH_DRAFT_XCHECK", "0") == "1"
-                  and self.mtp_rounds % 25 == 0 and W > 0)
+                  and self.mtp_rounds % 25 == 0 and W > 0 and not _dflash)
         _i8p = bool((pg._mtp_kv or {}).get("i8p"))
         r0 = rows[0]
         # Scalar draft comparison needs the full-depth fp16 shadow (skip under INT8).
@@ -1774,6 +1815,7 @@ class MTPMPBatchDriver:
             row["pending_bonus"] = bonus_id
             row["last_state"] = last_state
             row["expected_pos"] = rewind
+            row["_m_acc"] = m_acc
             self.mtp_acc += m_acc
             self.mtp_drafts += W
 
@@ -1781,7 +1823,14 @@ class MTPMPBatchDriver:
         # Built-in MTP: advance each row's drafter KV over its accepted tokens (drafts +
         # bonus) using the target's verified per-row states. The assistant drafter has no
         # own KV (it re-gathers from the target each round), so this hook is built-in only.
-        if hasattr(self.drafter, "commit_batch"):
+        if _dflash:
+            # DFlash context advances via the verify AUX rows (not target states).
+            # Mode B feeds vaux[:m_acc+1] (bonus + m_acc accepted drafts) at pos.
+            # Use the walk's explicit m_acc (budget truncation drops the bonus from
+            # pending, so len(pending)-1 would undercount by one -> context hole).
+            m_acc_list = [self.rows[r].get("_m_acc", 0) for r in rows]
+            self.drafter.feed_verify_batch(rows, vaux, m_acc_list, pos, mode_b=True)
+        elif hasattr(self.drafter, "commit_batch"):
             ids_list, states_list, pos_list = [], [], []
             for bi, r in enumerate(rows):
                 pend = self.rows[r]["pending"]
