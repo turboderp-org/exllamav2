@@ -2720,8 +2720,13 @@ class TPProcessGroup:
 
         # Draft KV at LOAD time with a clean allocator (the _alloc_mtp_kv lesson:
         # lazy allocation after a long prefill OOMs on a fragmented allocator).
-        # Row-indexed for the batch driver (one draft context per cache row).
-        drafter.alloc_kv(self.max_seq_len, max_batch=self.max_batch)
+        # Row-indexed for the batch driver (one draft context per cache row). The
+        # per-row depth is bounded by the per-row cache share (cache_tokens split
+        # across max_batch rows), NOT the full max_seq_len times every row -- the
+        # latter allocated max_batch x full-depth KV and OOMed the master at B>1
+        # (max_seq_len defaults to cache_size when unset, so B=4 tried ~25 GB).
+        _draft_depth = min(self.max_seq_len, self.cache_tokens // self.max_batch)
+        drafter.alloc_kv(_draft_depth, max_batch=self.max_batch)
         self._mtp_kv = None   # DFlash keeps no MTP gather shadow
         if os.environ.get("EXL2_VRAM_TRACE", "1") != "0":
             self._vram_breakdown()
