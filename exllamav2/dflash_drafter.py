@@ -439,18 +439,30 @@ class DFlashDrafter:
         print(f"[dflash] Q6 weight-only block-dequant GEMMs enabled ({n} matrices)", flush=True)
 
     def _mm(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """x @ w.t(); Q6 block-dequant fp16 GEMM when w is a packed Q6 tensor."""
+        """x @ w.t(); Q6 fused dequant-GEMM when w is a packed Q6 tensor.
+
+        Small m (the per-round draft block, q_len <= 16) runs the mtp_q6_gemm
+        kernel: bit-identical to dequant+matmul, ~15-40x faster (the old
+        block-dequant path reconstructed every weight matrix per call --
+        ~270 ms/draft vs ~10 ms, which made q6 drafting slower than the
+        acc-bypass fallback). Large m (context-feed chunks, cold path) keeps
+        block-dequant + cuBLAS: the kernel is capped at m <= 16 and chunking
+        2048 rows through it would be slower than one big fp16 GEMM."""
         if self._q6_w:
             e = self._w6.get(id(w))
             if e is not None:
                 from exllamav2.weight_quant import dequant_q6
+                from exllamav2.ext import exllamav2_ext as ext_c
                 q, s, g = e
                 n = q.shape[0]
                 # x may be 3-D (1, q_len, hidden) in the parallel block pass --
-                # flatten to 2-D for the block-dequant GEMM, restore the lead dims.
+                # flatten to 2-D for the GEMM, restore the lead dims.
                 shp = x.shape
-                xf = x.reshape(-1, shp[-1])
-                out = torch.empty((xf.shape[0], n), dtype=torch.half, device=x.device)
+                xf = x.reshape(-1, shp[-1]).contiguous()
+                m = xf.shape[0]
+                if m <= 16:
+                    return ext_c.mtp_q6_gemm(xf, q, s, g).view(*shp[:-1], n)
+                out = torch.empty((m, n), dtype=torch.half, device=x.device)
                 blk = 2048
                 for i in range(0, n, blk):
                     j = min(i + blk, n)

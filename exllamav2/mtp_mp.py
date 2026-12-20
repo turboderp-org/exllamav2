@@ -1059,7 +1059,7 @@ class MTPMPBatchDriver:
                   f"first_bonus={bonus} {_bt!r} heal={self.heal} "
                   f"budget={budget is not None} "
                   f"enabled={budget.enabled if budget else None} "
-                  f"end_tag={budget.end_tag!r} "
+                  f"end_tag={(budget.end_tag if budget else None)!r} "
                   f"in_reasoning={budget.in_reasoning if budget else None}",
                   flush=True)
 

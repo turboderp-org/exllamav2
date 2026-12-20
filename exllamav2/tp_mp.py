@@ -2738,13 +2738,20 @@ class TPProcessGroup:
         # rank's shard (the VC split assigns contiguous rank-ordered row ranges);
         # replicated head (EXL2_TP_VOCAB_HEAD=0): the master already holds it all.
         head_mod = self.model.modules[self.model.head_layer_idx]
+        # Weight-only quantized head (EXL2_HEAD_WEIGHTS int8/q6/int4): linear.weight
+        # holds the PACKED codes, not weights -- dequantize before assembly (the
+        # head-shard workers already do). Casting packed codes to fp16 puts ~1000x
+        # magnitude garbage rows in the drafter's borrowed head, so every draft
+        # argmax lands in the corrupted vocab range: draft_agree 0, acc 0, bypass.
+        _hw = (head_mod.head_int8_dequant() if getattr(head_mod, "_head_int8", False)
+               else head_mod.linear.weight)
         if getattr(head_mod, "_tp_vocab_parallel", False):
-            shards = [head_mod.linear.weight.detach().cpu()]
+            shards = [_hw.detach().cpu()]
             for device, w in sorted(self.workers.items()):
                 shards.append(w.call("head-shard"))
             weight = torch.cat(shards, dim = 0)
         else:
-            weight = head_mod.linear.weight.detach().clone()
+            weight = _hw.detach().clone()
         drafter.set_head(weight, head_mod.padding)
 
         # Draft KV at LOAD time with a clean allocator (the _alloc_mtp_kv lesson:
