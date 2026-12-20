@@ -11,6 +11,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+
 // EXL2.5 tensor-core dot gate (EXL2_EXL25_TC, default ON per user directive
 // 2026-12-09; =0 kill switch restores the hfma2 lane). m >= 16 ONLY: same-session
 // A/B on sm86 @200W measured TC 0.3-0.7x at m=4 and ~coin-flip at m=8 (the MMA's
@@ -226,14 +229,23 @@ half* exl25_get_scratch(int device, size_t numel)
         return NULL;
     }
 
+    // Allocate through PyTorch's caching allocator, NOT raw cudaMalloc. A raw
+    // cudaMalloc scratch lives outside the allocator's pool and can land on memory
+    // the allocator hands to a live tensor (e.g. the DFlash drafter's ~1.4 GB of
+    // post-load allocations on cuda:0): the m>32 reconstruct+cuBLAS lane then reads
+    // corrupted transformed activations -> garbled prefill logits. Sharing the pool
+    // means the held scratch can never overlap a live tensor. (Muse-Glimmer BUG #4.)
     half* ptr = NULL;
-    cudaError_t err = cudaMalloc(&ptr, numel * sizeof(half));
-    if (err != cudaSuccess)
     {
-        fprintf(stderr, " ## EXL2.5 transform scratch alloc failed: %s\n", cudaGetErrorString(err));
+        c10::cuda::CUDAGuard guard(device);
+        ptr = (half*) c10::cuda::CUDACachingAllocator::raw_alloc(numel * sizeof(half));
+    }
+    if (!ptr)
+    {
+        fprintf(stderr, " ## EXL2.5 transform scratch alloc failed\n");
         return NULL;
     }
-    if (it != exl25_scratch.end()) cudaFree(it->second.first);
+    if (it != exl25_scratch.end()) c10::cuda::CUDACachingAllocator::raw_delete(it->second.first);
     exl25_scratch[device] = { ptr, numel };
     return ptr;
 }
