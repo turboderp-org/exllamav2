@@ -12,6 +12,12 @@ os.environ.setdefault("EXL2_KV_POOL", "1")
 os.environ.setdefault("EXL2_KV_K", "int8")
 os.environ.setdefault("EXL2_KV_V", "int8")
 os.environ.setdefault("EXL2_KV_SWA", "fp16")
+# Match the server drafter quant config (mtp_weights q6 / mtp_kv_cache int8 /
+# head_weights int8 / sparse_weights q6).
+os.environ.setdefault("EXL2_MTP_WEIGHTS", "q6")
+os.environ.setdefault("EXL2_EAGLE_KV", "int8")
+os.environ.setdefault("EXL2_HEAD_WEIGHTS", "int8")
+os.environ.setdefault("EXL2_SPARSE_WEIGHTS", "q6")
 
 import torch
 
