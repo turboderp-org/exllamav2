@@ -1547,9 +1547,18 @@ class TPContext:
             self.device = rank
             # Keep num_devices as the GLOBAL device count: it sizes per-device lists that are
             # indexed by global rank (out_features_tp etc.), and the loaders rely on it.
-            self.num_devices = max(
-                [d for d, _, _ in (self.kv_split or [])] + [rank]
-            ) + 1
+            # Compute from the UNION of all per-device splits (same device set all_devices()
+            # uses), NOT kv_split alone: replicated-attention models (Muse-Glimmer, nkv=2 <
+            # world=4) have a kv_split spanning only the KV-owning devices, so a kv_split-only
+            # max made num_devices rank-dependent (2/2/3/4). P2PComm takes num_devices as its
+            # world size, so each rank built a different-sized arena with different protocol
+            # offsets -> ranks 2/3 wrote past peer 0's smaller arena -> probe illegal access
+            # -> poisoned CUDA context -> the NCCL-fallback agreement aborted (startup crash).
+            devs = set([d for d, _, _ in (self.kv_split or [])])
+            devs |= set([d for d, _, _ in (self.id_split or [])])
+            devs |= set([d for d, _, _ in (self.vc_split or [])])
+            devs.add(rank)
+            self.num_devices = max(devs) + 1
 
     def is_worker(self) -> bool:
         return self.rank is not None

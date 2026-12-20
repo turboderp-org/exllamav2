@@ -145,6 +145,9 @@ class P2PComm:
                     peers.append(ext_c.p2p_ipc_open(bytes.fromhex(v)))
             self.peer_ptrs = torch.tensor(peers, dtype = torch.int64, device = rank)
             self.peer_ptrs_dev = self.peer_ptrs.to(rank)
+            if os.environ.get("EXL2_P2P_PROBE_DBG") == "1":
+                torch.cuda.synchronize(rank)
+                print(f"[p2p-dbg] rank {rank}: IPC open OK ptrs={[hex(int(p)) for p in peers]}", flush=True)
         except Exception as e:
             setup_ok = False
             print(f"[p2p] rank {rank}: arena/IPC setup failed ({type(e).__name__}: {e})",
@@ -241,6 +244,7 @@ class P2PComm:
     def _probe(self) -> bool:
         # Uses the UNGATED raw paths: self.enabled is still False here (it is set
         # only after this probe passes) -- the public wrappers would short-circuit.
+        _pdb = os.environ.get("EXL2_P2P_PROBE_DBG") == "1"
         n = 16
         shard = torch.full((n,), float(self.rank + 1), dtype = torch.half, device = self.rank)
         out = self._ag_raw(shard, ("__probe_ag__",), (n * self.world,))
@@ -248,6 +252,8 @@ class P2PComm:
             print(f"[p2p] rank {self.rank}: probe AG slot unavailable", flush = True)
             return False
         torch.cuda.synchronize(self.rank)
+        if _pdb:
+            print(f"[p2p-dbg] rank {self.rank}: probe AG sync OK", flush=True)
         expect = torch.cat([torch.full((n,), float(p + 1), dtype = torch.half,
                                        device = self.rank) for p in range(self.world)])
         if not torch.equal(out, expect):
@@ -259,6 +265,8 @@ class P2PComm:
             print(f"[p2p] rank {self.rank}: probe AR refused", flush = True)
             return False
         torch.cuda.synchronize(self.rank)
+        if _pdb:
+            print(f"[p2p-dbg] rank {self.rank}: probe AR sync OK", flush=True)
         ok = bool(torch.equal(t, torch.full((n,), float(self.world),
                                             dtype = torch.float32, device = self.rank)))
         if not ok:
