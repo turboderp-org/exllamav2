@@ -1891,7 +1891,8 @@ class MTPMPBatchDriver:
                                 print(f"[mtp-mp-batch] acc-bypass DISENGAGED: probe "
                                       f"acc/round {_pavg:.3f} -- drafting restored", flush=True)
                 elif not self._bypass \
-                        and self._full_rounds >= (6 if self._dflash else 24) \
+                        and self._full_rounds >= (
+                            6 if getattr(self.drafter, "is_dflash", False) else 24) \
                         and self._acc_ema < 0.15:
                     # DFlash drafts eagerly (~240 ms/round) and its acceptance is
                     # established within a few rounds; a 24-round warmup burns ~7 s
