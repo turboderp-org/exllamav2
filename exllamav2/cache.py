@@ -3213,6 +3213,87 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         self.ring_pages = self.kv_state_size // page_size
         self.num_pages_full = self.pool_tokens // page_size
         self.num_pages_swa = self.ring_pages * (batch_size + idle_lineages)
+
+        # ---- Load-time prefill headroom guard (2026-12-20 zombie-crash fix) ----
+        # The full-group arena scales with num_pages_full and is the dominant VRAM
+        # consumer on the master rank (replicated KV keeps the whole pool on every
+        # rank). If it consumes all free VRAM, the first long prefill OOMs mid-
+        # collective, desyncing the TP group -> NCCL watchdog SIGABRT -> dead-worker
+        # cascade -> wedged recovery. Reserve prefill activation headroom by capping
+        # the pool depth to what fits, MIN-agreed across ranks so replicated/sharded
+        # pools stay consistent. Opt out / tune via EXL2_TP_PREFILL_HEADROOM_MB.
+        if self.num_pages_full > 0 and os.environ.get("EXL2_TP_HEADROOM_GUARD", "1") != "0":
+            def _nbytes(shape, dtype):
+                if not shape:
+                    return 0
+                n = 1
+                for s in shape:
+                    n *= s
+                return n * torch.empty(0, dtype=dtype).element_size()
+
+            _full_bpp = 0   # full-group bytes per page (scales with num_pages_full)
+            _swa_fixed = 0  # SWA-group bytes (fixed; independent of num_pages_full)
+            for i in range(self.num_hidden_layers):
+                kvh = self.layer_num_kv_heads[i]
+                if kvh <= 0:
+                    continue
+                hd = self.layer_head_dims[i]
+                bits = self.kv_modes_swa if self.is_swa_layer[i] else self.kv_modes_full
+                if hd not in (64, 128, 256, 512):
+                    bits = (16, 16)
+                kb, vb = bits
+                _np = self.num_pages_swa if self.is_swa_layer[i] else 1
+                _b = (_nbytes(kv_storage_shape(_np, page_size, kvh, hd, kb), kv_storage_dtype(kb))
+                      + _nbytes(kv_storage_shape(_np, page_size, kvh, hd, vb), kv_storage_dtype(vb))
+                      + _nbytes(kv_scale_shape(_np, page_size, kvh, hd, kb), torch.half)
+                      + _nbytes(kv_scale_shape(_np, page_size, kvh, hd, vb), torch.half))
+                if self.is_swa_layer[i]:
+                    _swa_fixed += _b
+                else:
+                    _full_bpp += _b
+
+            if _full_bpp > 0:
+                _free, _total = torch.cuda.mem_get_info(dev)
+                _hidden = getattr(cfg, "hidden_size", 4096)
+                _chunk = getattr(cfg, "max_input_len", 2048)
+                # fp32 residual + post-norm + MLP intermediates live during a prefill
+                # chunk; ~8x the fp32 residual covers the transient peak, plus a fixed
+                # margin for fragmentation / NCCL / allocator overhead.
+                _def_mb = (_chunk * _hidden * 4 * 8) // (1024 ** 2) + 384
+                _head_mb = int(os.environ.get("EXL2_TP_PREFILL_HEADROOM_MB",
+                                              str(max(_def_mb, 512))))
+                _H = _head_mb * 1024 ** 2
+                _affordable = max(1, (_free - _swa_fixed - _H) // _full_bpp)
+                _capped = min(self.num_pages_full, _affordable)
+                _world = tp_context.num_devices if tp_context is not None else 1
+                if _world > 1:
+                    import torch.distributed as dist
+                    if dist.is_available() and dist.is_initialized():
+                        _t = torch.tensor([_capped], dtype=torch.int64, device=dev)
+                        dist.all_reduce(_t, op=dist.ReduceOp.MIN)
+                        _capped = int(_t.item())
+                if _capped < self.num_pages_full:
+                    _old_tokens = self.pool_tokens
+                    self.num_pages_full = _capped
+                    self.pool_tokens = _capped * page_size
+                    self.max_pages_seq = min(self.max_pages_seq, _capped)
+                    self.max_seq_len = self.max_pages_seq * page_size
+                    # Rebuild per-layer shape bookkeeping to the capped depth.
+                    for li in range(self.num_hidden_layers):
+                        kvh = self.layer_num_kv_heads[li]
+                        hd = self.layer_head_dims[li]
+                        self.layer_shapes_basic[li] = (batch_size, self.max_seq_len, kvh, hd)
+                        self.layer_shapes_wk[li] = (batch_size, self.max_seq_len, kvh, hd)
+                        self.layer_shapes_wv[li] = (batch_size, self.max_seq_len, kvh, hd)
+                        self.layer_shapes_s[li] = (batch_size, self.max_seq_len, kvh, hd // 32)
+                    self.shape_basic = self.layer_shapes_basic[0]
+                    self.shape_wk = self.layer_shapes_wk[0]
+                    self.shape_wv = self.layer_shapes_wv[0]
+                    self.shape_s = self.layer_shapes_s[0]
+                    print(f"[kv-headroom] rank {rank} capped KV pool {_old_tokens}->"
+                          f"{self.pool_tokens} tokens (max_seq_len {self.max_seq_len}); "
+                          f"free {_free // 1024 ** 2} MiB, reserving {_head_mb} MiB prefill headroom")
+
         self.arenas = {
             "full": PageArena("full", self.num_pages_full, page_size),
             "swa": PageArena("swa", self.num_pages_swa, page_size),

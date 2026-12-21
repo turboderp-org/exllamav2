@@ -2384,6 +2384,13 @@ def _fanout_drain(fn):
             return fn(self, *a, **k)
         except Exception:
             self._drain_pending_replies()
+            # The master dispatched to workers then raised mid-rendezvous (e.g. a
+            # prefill OOM): the group's collective state is desynced and cannot be
+            # repaired by draining pipe bytes. Declare it failed so the owner's
+            # workers_alive() gate triggers a full reload instead of reusing the
+            # poisoned group (which wedges the next forward in blocking NCCL until
+            # the watchdog SIGABRTs the workers -- the 2026-12-20 zombie cascade).
+            self._group_failed = True
             raise
     return wrapper
 
@@ -2415,6 +2422,12 @@ class TPProcessGroup:
         # sequence path untouched.
         self.max_batch = max(1, int(max_batch))
         self.workers: dict[int, TPWorkerHandle] = {}
+        # Set when a fanout's master-side step raises after dispatching to workers:
+        # the collective rendezvous is desynced (workers wait mid-NCCL for ops the
+        # master will never issue). The pipe drain keeps bytes aligned but cannot
+        # repair that, so the group must be rebuilt (model reload) rather than reused
+        # -- reusing it wedges the next forward in a blocking NCCL collective.
+        self._group_failed = False
         self.master_ctx = None
         self.model = None
         self.cache = None
@@ -2711,6 +2724,32 @@ class TPProcessGroup:
                 pass
 
     @_fanout_drain
+    def disable_mtp(self):
+        """Tear down drafter wiring and FREE its device memory. Called when drafter
+        init fails (e.g. DFlash alloc_kv OOM): enable_mtp sets self.mtp_drafter and
+        _enable_dflash assembles the full lm_head copy + drafter weights on the master
+        GPU BEFORE the KV allocation that OOMs. Without this cleanup those several GiB
+        stay resident (tp_group still references the drafter even after the owner drops
+        its own handle), leaving <200 MiB free on GPU0 -> the first long prefill OOMs
+        mid-collective and desyncs the TP group (the 2026-12-20 dead-worker zombie
+        cascade). The owner must also drop its own mtp_drafter reference."""
+        drafter = self.mtp_drafter
+        self.mtp_drafter = None
+        self._mtp_kv = None
+        if self.model is not None:
+            self.model._dflash_aux_taps = None
+        # Clear aux taps on every rank (empty list; the capture is collective).
+        for _, w in sorted(self.workers.items()):
+            try:
+                w.send("set-aux-taps", ([],))
+                w.recv()
+            except Exception:
+                pass
+        del drafter
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+
     def _enable_dflash(self, drafter):
         """DFlash wiring: aux taps on every rank, the full lm_head copy (vocab
         shards gathered), the drafter's KV allocation, and load-time warmup of
@@ -5254,6 +5293,8 @@ class TPProcessGroup:
         """False once any worker process has died (OOM-kill, native crash) or its
         pipe hit EOF. A dead group cannot be revived by a new scheduler -- the
         owner must rebuild it (full model reload)."""
+        if self._group_failed:
+            return False
         return all(not w.dead and w.proc.is_alive()
                    for w in self.workers.values())
 

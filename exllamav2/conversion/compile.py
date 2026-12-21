@@ -97,6 +97,12 @@ def compile_model(job, save_fn, model):
         extra_tensors += [k for k in cfg.tensor_file_map.keys() if k.startswith(cfg.arch.mtp_prefix)]
     extra_tensors_size = 0
 
+    # Track which keys land in each temp shard so a correct index can be written
+    # after the shards are renamed (the source HF index maps the ORIGINAL fp16
+    # names to the ORIGINAL shard count -- copying it verbatim is bogus).
+    shard_keys = {}
+    total_size = 0
+
     while index < len(model.modules) or len(extra_tensors):
 
         if index < len(model.modules):
@@ -336,6 +342,8 @@ def compile_model(job, save_fn, model):
 
                 out_filename = os.path.join(out_dir, f"output_temp_{file_index}.safetensors")
                 save_file(save_dict, out_filename)
+                shard_keys[file_index] = list(save_dict.keys())
+                total_size += _dsize(save_dict)
                 file_index += 1
 
                 out_dict = dont_save_dict
@@ -371,6 +379,24 @@ def compile_model(job, save_fn, model):
     if extra_tensors_size:
         print(f" -- Tensors copied (MM components): {extra_tensors_size // (1024 ** 2):,} MB")
 
+    # Write a correct index for the COMPILED output: quantized keys mapped to the
+    # actual output shard names. The source HF index (original fp16 keys, original
+    # shard count) is stale and must not be used -- it is skipped in the copy below.
+    out_dir = job["out_dir"]
+    if job["compile_full"] is not None: out_dir = job["compile_full"]
+    weight_map = {}
+    for i in range(num_files):
+        if num_files == 1:
+            shard_name = "output.safetensors"
+        else:
+            shard_name = f"output-{i + 1:05}-of-{num_files:05}.safetensors"
+        for k in shard_keys.get(i + 1, []):
+            weight_map[k] = shard_name
+    index_json = os.path.join(out_dir, "model.safetensors.index.json")
+    with open(index_json, "w", encoding = "utf8") as f:
+        json.dump({ "metadata": { "total_size": total_size }, "weight_map": weight_map }, f, indent = 2)
+    print(f" -- Wrote index {index_json} ({len(weight_map)} tensors, {num_files} shards)")
+
     # Copy all non-tensor files from the model's directory if compiling a full model
 
     if job["compile_full"] is not None:
@@ -385,7 +411,9 @@ def compile_model(job, save_fn, model):
         if len(bin_files) > 0:
             print(f" !! Ignoring *.bin files in source dir")
             tensor_files_set.update(bin_files)
-        non_tensor_files = [f for f in all_files if os.path.join(input_dir, f) not in tensor_files_set]
+        non_tensor_files = [f for f in all_files
+                            if os.path.join(input_dir, f) not in tensor_files_set
+                            and f != "model.safetensors.index.json"]
 
         for f in non_tensor_files:
             print(f" --   {f}")
