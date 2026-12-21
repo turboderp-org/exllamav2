@@ -1165,7 +1165,12 @@ class ExLlamaV2NemoBlock(ExLlamaV2Module):
             self.moe.tp_load_rank(rank)
         if self.dense_w1 is not None:
             self.dense_w1.tp_load_rank(rank, BROADCAST_ID)
-            self.dense_w2.tp_load_rank(rank, BROADCAST_RS)
+            # w2 is ROW-parallel over the intermediate: same BROADCAST_ID split as
+            # w1's column shard (128-aligned -> HAD row slice legal), natural-order
+            # h in, full-hidden partial out -> all_reduce_hidden. The column loader
+            # sliced w2's OUTPUT instead, leaving in_features full (12288) while h
+            # is the local intermediate width -> "a and b have incompatible shapes".
+            self.dense_w2.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
         # load raw logits (replicated)
         t = self.load_multi(self.key + ".attention_connection",
                             ["reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"])
