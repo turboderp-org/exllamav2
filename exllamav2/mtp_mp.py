@@ -1134,14 +1134,15 @@ class MTPMPBatchDriver:
                         idx = torch.as_tensor(list(pt), dtype=torch.long)
                         idx = idx[(idx >= 0) & (idx < vocab)]
                         allow[idx] = True
-            except Exception:
+            except Exception as _fe:
                 # A filter that cannot produce a mask must not wedge the row: fall
                 # back to unconstrained for this step rather than raising mid-round.
                 if not _FILTER_MASK_WARNED:
                     _FILTER_MASK_WARNED = True
-                    print("[mtp-mp-batch] WARNING: a grammar filter raised while "
-                          "building its allowed-token mask; constraint dropped for "
-                          "this step (further occurrences silent)", flush=True)
+                    print(f"[mtp-mp-batch] WARNING: a grammar filter raised while "
+                          f"building its allowed-token mask ({type(_fe).__name__}: "
+                          f"{_fe}); constraint dropped for this step (further "
+                          f"occurrences silent)", flush=True)
                 continue
             mask = allow if mask is None else (mask & allow)
         if mask is not None and not bool(mask.any()):
