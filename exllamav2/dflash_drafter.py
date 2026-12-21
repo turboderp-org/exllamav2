@@ -1217,7 +1217,7 @@ class DFlashDrafter:
                 q = torch.softmax(scores / draft_temp, dim = -1)
                 u = rng()
                 idx = int(torch.searchsorted(torch.cumsum(q, dim = -1),
-                                             torch.tensor(u, dtype = q.dtype)).item())
+                                             torch.tensor(u, dtype = q.dtype, device = q.device)).item())
                 idx = min(idx, q.numel() - 1)
                 tok = int(cand[t, idx])
                 qinfo.append((cand[t].cpu(), q.cpu(), float(q[idx])))
