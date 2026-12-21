@@ -287,36 +287,39 @@ def shuffle_q_weight_host(
 
     a = q_weight.numpy().view(np.uint32)
 
-    # 8-bit region: no-op, but the row cursor still advances.
-    k = 0
-    p = 0
-    while k < r8:
-        p += 1
-        k += 4
+    # 8-bit region: shuffle_8bit_4 is a no-op; the packed-row cursor still advances
+    # one row per 4 logical rows.
+    p = r8 // 4
 
-    while k < r6:
-        _shuffle_6bit_16(a, p)
-        p += 3
-        k += 16
+    # Vectorized over ALL blocks in each bit region. The shuffle functions are
+    # element-wise numpy ops + fancy indexing, so passing an array of block-start
+    # rows batches them in one call. The former per-block Python while-loop was
+    # O(blocks) interpreter calls — for a 512-expert MoE row-parallel load that is
+    # millions of calls (minutes, indistinguishable from a hang). Byte-identical:
+    # same bit ops, just batched.
+    n6 = (r6 - r8) // 16
+    if n6:
+        _shuffle_6bit_16(a, p + 3 * np.arange(n6))
+        p += 3 * n6
 
-    while k < r5:
-        _shuffle_5bit_32(a, p)
-        p += 5
-        k += 32
+    n5 = (r5 - r6) // 32
+    if n5:
+        _shuffle_5bit_32(a, p + 5 * np.arange(n5))
+        p += 5 * n5
 
-    while k < r4:
-        _shuffle_4bit_8(a, p)
-        p += 1
-        k += 8
+    n4 = (r4 - r5) // 8
+    if n4:
+        _shuffle_4bit_8(a, p + np.arange(n4))
+        p += n4
 
-    while k < r3:
-        _shuffle_3bit_32(a, p)
-        p += 3
-        k += 32
+    n3 = (r3 - r4) // 32
+    if n3:
+        _shuffle_3bit_32(a, p + 3 * np.arange(n3))
+        p += 3 * n3
 
-    while k < r2:
-        _shuffle_2bit_16(a, p)
-        p += 1
-        k += 16
+    n2 = (r2 - r3) // 16
+    if n2:
+        _shuffle_2bit_16(a, p + np.arange(n2))
+        p += n2
 
     return q_weight

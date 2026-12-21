@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 import os
 import torch
 from exllamav2.util import get_all_gpu_memory, integer_split
@@ -45,6 +46,7 @@ BROADCAST_Q = 4
 # independent, so ranks never exchange recurrent state).
 BROADCAST_GDN_K = 5
 BROADCAST_GDN_V = 6
+BROADCAST_MOE_ID = 7
 
 # Decode-time replicated-residual flow (EXL2_TP_DECODE_REPLICATED): forwards with
 # q_len <= this threshold keep the residual FULL-width on every rank instead of the
@@ -1113,9 +1115,19 @@ class TPContext:
         self.gdn_k_split_devs = None
         self.gdn_v_split = None
         self.gdn_v_split_devs = None
+        self.moe_id_split = None
+        self.moe_id_split_devs = None
         if getattr(cfg, "hybrid_linear_attn", False):
             _group = cfg.linear_num_value_heads // cfg.linear_num_key_heads
-            gdn_k_split = integer_split(cfg.linear_num_key_heads, gpu_split)
+            # HAD quantization requires 128-aligned row splits. The value-head
+            # row-parallel layers (GDP wo / GDN out_proj) split by heads × dv, so
+            # quantize the head split to a granularity that keeps head_count*dv a
+            # multiple of 128 (dv=64 -> 2 heads, dv=128 -> 1). An odd head count
+            # (e.g. 5×64=320) otherwise fails _exl25_bind_args' hadamard check.
+            _hgran = 128 // math.gcd(cfg.linear_value_head_dim, 128)
+            if cfg.linear_num_key_heads % _hgran:
+                _hgran = 1
+            gdn_k_split = [_hgran * s for s in integer_split(cfg.linear_num_key_heads // _hgran, gpu_split)]
             gdn_v_split = [s * _group for s in gdn_k_split]
             gdn_ratio = [s / cfg.linear_num_value_heads for s in gdn_v_split]
             ExLlamaV2GatedDeltaNet_ = sys.modules["exllamav2.gdn"].ExLlamaV2GatedDeltaNet
@@ -1138,6 +1150,12 @@ class TPContext:
         # MLP split
 
         id_split = [s * 128 for s in integer_split(cfg.intermediate_size // 128, gpu_split, 2)]
+        # NemoChonk MoE experts use a smaller intermediate (nemo_expert_hidden_dim,
+        # e.g. 4096) than the dense FFN (intermediate_size, e.g. 12288). They need
+        # their own 128-aligned split, else later ranks' expert shards exceed the
+        # expert width and the worker load fails (master then hangs on w.recv()).
+        _moe_inter = getattr(cfg, "nemo_expert_hidden_dim", None)
+        moe_id_split = [s * 128 for s in integer_split(_moe_inter // 128, gpu_split, 2)] if _moe_inter else None
         rs_split = [s * 32 for s in integer_split(cfg.hidden_size // 32, gpu_split, 8)]
 
         # Vocab split
@@ -1164,6 +1182,8 @@ class TPContext:
         if getattr(cfg, "hybrid_linear_attn", False):
             self.gdn_k_split, self.gdn_k_split_devs = set_split(gdn_k_split)
             self.gdn_v_split, self.gdn_v_split_devs = set_split(gdn_v_split)
+        if moe_id_split is not None:
+            self.moe_id_split, self.moe_id_split_devs = set_split(moe_id_split)
 
         # One split set per distinct attention geometry.
         #
@@ -1573,6 +1593,8 @@ class TPContext:
             full = self.gdn_k_split
         elif broadcast_type == BROADCAST_GDN_V:
             full = self.gdn_v_split
+        elif broadcast_type == BROADCAST_MOE_ID:
+            full = self.moe_id_split
         elif self.geometry_key_active is not None:
             sp = self.geometry_splits[self.geometry_key_active]
             if broadcast_type == BROADCAST_KV: full = sp["kv"][0]
@@ -1612,6 +1634,7 @@ class TPContext:
         """
         if broadcast_type == BROADCAST_GDN_K: return self.gdn_k_split
         if broadcast_type == BROADCAST_GDN_V: return self.gdn_v_split
+        if broadcast_type == BROADCAST_MOE_ID: return self.moe_id_split
         if self.geometry_key_active is not None:
             sp = self.geometry_splits[self.geometry_key_active]
             if broadcast_type == BROADCAST_KV: return sp["kv"][0]
@@ -1631,6 +1654,7 @@ class TPContext:
 
         if broadcast_type == BROADCAST_GDN_K: return self.gdn_k_split_devs
         if broadcast_type == BROADCAST_GDN_V: return self.gdn_v_split_devs
+        if broadcast_type == BROADCAST_MOE_ID: return self.moe_id_split_devs
         return [
             self.kv_split_devs,
             self.id_split_devs,

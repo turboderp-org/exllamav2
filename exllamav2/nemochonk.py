@@ -47,7 +47,7 @@ from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.gdn import (
     _recurrent_scan_raw, _chunk_scan, _l2norm, _stage_put,
 )
-from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V
+from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V, BROADCAST_MOE_ID
 from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair
 
 from typing import TYPE_CHECKING
@@ -923,23 +923,26 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         # w2 row-sharded; shared FFN column/row sharded. Latent sum allreduced.
         self.is_tp = True
         ctx = self.model.tp_context
-        for d, a, b in ctx.get_split(BROADCAST_ID):
+        # MoE experts use nemo_expert_hidden_dim (4096), NOT the dense FFN's
+        # intermediate_size (12288) that BROADCAST_ID spans — BROADCAST_MOE_ID is
+        # the 128-aligned split over the expert intermediate.
+        for d, a, b in ctx.get_split(BROADCAST_MOE_ID):
             if d == rank:
                 self.tp_inter_a, self.tp_inter_b = a, b
         self.tp_inter = self.tp_inter_b - self.tp_inter_a
         self.gate.load()
         self.down_proj.load()
         self.up_proj.load()
-        # Expert/shared w2 is ROW-parallel over the intermediate (BROADCAST_ID),
-        # mirroring MLP's DOWN_RS path: the quantized row GEMM applies w2's q_perm
-        # IN-KERNEL, so w1 must load NATURAL (no output_map remap — pre-remapping
-        # double-permutes the activation). The old column-loader + BROADCAST_RS
-        # left w2 full-width on rank 0 (latent out 768 < hidden 3072) and OOMed.
-        self.shared_w1.tp_load_rank(rank, BROADCAST_ID)
-        self.shared_w2.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
+        # Expert/shared w2 is ROW-parallel over the expert intermediate, mirroring
+        # MLP's DOWN_RS path: the quantized row GEMM applies w2's q_perm IN-KERNEL,
+        # so w1 must load NATURAL (no output_map remap — pre-remapping double-permutes
+        # the activation). The old column-loader + BROADCAST_RS left w2 full-width on
+        # rank 0 (latent out 768 < hidden 3072) and OOMed.
+        self.shared_w1.tp_load_rank(rank, BROADCAST_MOE_ID)
+        self.shared_w2.tp_load_rank_row(rank, BROADCAST_MOE_ID, BROADCAST_RS)
         for e in range(self.num_experts):
-            self.w1[e].tp_load_rank(rank, BROADCAST_ID)
-            self.w2[e].tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
+            self.w1[e].tp_load_rank(rank, BROADCAST_MOE_ID)
+            self.w2[e].tp_load_rank_row(rank, BROADCAST_MOE_ID, BROADCAST_RS)
         fk = self.ffn_key
         t = self.load_multi(fk, ["router_biases", "routed_expert_norm.weight", "shortcut_moe_pre_norm.weight"])
         self.router_biases = t["router_biases"].float().to(self.device())

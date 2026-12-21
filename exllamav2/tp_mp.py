@@ -106,6 +106,10 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
         torch.cuda.set_device(device)
         from exllamav2 import crash_debug
         crash_debug.set_rank(rank)
+        _hd = os.environ.get("EXL2_HANG_DUMP")
+        if _hd:
+            import faulthandler
+            faulthandler.dump_traceback_later(float(_hd), exit = True)
         ctx = _init_pg(device, world_size, rank, init_method, uuid_hex)
 
         from exllamav2 import ExLlamaV2, ExLlamaV2Config
@@ -2594,6 +2598,10 @@ class TPProcessGroup:
         port = _find_free_port()
         self._init_method = "tcp://127.0.0.1:%d" % port
         uuid_hex = uuid.uuid4().hex
+        _hd = os.environ.get("EXL2_HANG_DUMP")
+        if _hd:
+            import faulthandler
+            faulthandler.dump_traceback_later(float(_hd), exit = True)
 
         for rank, device in enumerate(range(len(self.gpu_split))):
             if device == self.master_device:
