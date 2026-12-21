@@ -27,7 +27,7 @@ MAXSEQ = int(os.environ.get("DFLASH_MAXSEQ", "4096"))
 W = int(os.environ.get("DFLASH_NUM_TOKENS", "7"))
 ROUNDS = int(os.environ.get("DFLASH_ROUNDS", "80"))
 PROMPT = os.environ.get("DFLASH_PROMPT", "Hello, how are you today?")
-SPLIT = [20.0, 22.0, 22.0, 22.0]
+SPLIT = [float(x) for x in os.environ.get("DFLASH_SPLIT", "20,22,22,22").split(",")]
 BUDGET = len(sys.argv) > 1 and sys.argv[1] == "budget"
 
 
@@ -76,6 +76,9 @@ def main():
     drv.begin_row(0, ids, logits, state, settings=settings, tokenizer=tok,
                   seq_ids=seq_ids, aux=aux, aux_p0=0)
     print("[batch-repro] begin_row done ctx_len=%d" % drafter._ctx_len[0], flush=True)
+    free0, tot0 = torch.cuda.mem_get_info(0)
+    print("[batch-repro] GPU0 used=%d MiB free=%d MiB (weights=%s)"
+          % ((tot0 - free0) // 2**20, free0 // 2**20, drafter._w_mode), flush=True)
 
     out = []
     for _ in range(ROUNDS):

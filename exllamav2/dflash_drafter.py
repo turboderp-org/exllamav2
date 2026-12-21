@@ -411,26 +411,37 @@ class DFlashDrafter:
             assert self.sel_succ_codebook.shape == (self.vocab_size, self.selector_rank), \
                 f"selector successor codebook {tuple(self.sel_succ_codebook.shape)}"
 
-        # Q6 weight-only option (EXL2_MTP_WEIGHTS=q6). DFlash's parallel block pass
-        # has m > 16, so it uses a block-dequant fp16 GEMM (not the m<=16 GEMV).
+        # Weight-only quantization (EXL2_MTP_WEIGHTS = fp16/int8/int4/q6). The
+        # per-round draft block (q_len <= 16) runs the fused mtp_*_gemm kernels;
+        # large-m context-feed chunks use block-dequant + cuBLAS. int8 = per-group
+        # 128, int4/q6 = per-group 32 (the same schemes as the EAGLE/Gemma drafters).
         from exllamav2.weight_quant import resolve_weight_mode
         self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
         self._q6_w = self._w_mode == "q6"
-        self._w6 = {}
-        if self._q6_w:
-            self._quantize_q6()
+        self._int8_w = self._w_mode == "int8"
+        self._int4_w = self._w_mode == "int4"
+        self._wq = {}   # id(packed weight) -> (q, s, group, bits)
+        if self._q6_w or self._int8_w or self._int4_w:
+            self._quantize_weights()
 
-    def _quantize_q6(self):
-        from exllamav2.weight_quant import quantize_q6, q6_group_for
+    def _quantize_weights(self):
+        from exllamav2.weight_quant import (quantize_q6, q6_group_for,
+            quantize_int8, int8_group_for, quantize_int4, int4_group_for)
+        if self._q6_w:
+            quant, group_for, bits = quantize_q6, q6_group_for, 6
+        elif self._int8_w:
+            quant, group_for, bits = quantize_int8, int8_group_for, 8
+        else:
+            quant, group_for, bits = quantize_int4, int4_group_for, 4
         n = 0
         with torch.inference_mode(False):
             def pack(w):
                 nonlocal n
-                grp = q6_group_for(w.shape[1])
+                grp = group_for(w.shape[1])
                 if grp == 0:
                     return None
-                q, s = quantize_q6(w, grp)
-                self._w6[id(q)] = (q, s, grp)
+                q, s = quant(w, grp)
+                self._wq[id(q)] = (q, s, grp, bits)
                 n += 1
                 return q
             self.fc = pack(self.fc)
@@ -440,54 +451,64 @@ class DFlashDrafter:
             if self.fc is None or any(getattr(L, a) is None for L in self.layers
                                       for a in ("q_proj", "k_proj", "v_proj", "o_proj",
                                                 "gate", "up", "down")):
-                print("[dflash] Q6 needs K % 4 == 0; staying fp16", flush=True)
-                self._q6_w = False
-                self._w6 = {}
+                print(f"[dflash] {self._w_mode} needs a kernel-legal K "
+                      f"(q6: K%4, int8: K%128, int4: K%8); staying fp16", flush=True)
+                self._q6_w = self._int8_w = self._int4_w = False
+                self._w_mode = "fp16"
+                self._wq = {}
                 return
-            # fused_kv = concat of packed k/v rows; scales concat along dim 0 (all
-            # k/v share K=hidden, group 32), so per-row dequant stays correct.
+            # fused_kv = concat of packed k/v rows; scales concat along dim 0. All
+            # k/v share K=hidden and the same group, so per-row dequant stays correct.
             kv_rows, kv_scales = [], []
             for L in self.layers:
                 for attr in ("k_proj", "v_proj"):
-                    q, s, g = self._w6[id(getattr(L, attr))]
+                    q, s, g, _b = self._wq[id(getattr(L, attr))]
                     kv_rows.append(q); kv_scales.append(s)
             self.fused_kv = torch.cat(kv_rows, dim=0)
-            self._w6[id(self.fused_kv)] = (self.fused_kv, torch.cat(kv_scales, dim=0),
-                                         q6_group_for(self.fused_kv.shape[1] * 4 // 3))
-        print(f"[dflash] Q6 weight-only block-dequant GEMMs enabled ({n} matrices)", flush=True)
+            # Logical K from the packed width: int4 = 2 nibbles/byte, q6 = 4 values/3 bytes.
+            packed_w = self.fused_kv.shape[1]
+            logical_K = packed_w * 2 if bits == 4 else (packed_w * 4 // 3 if bits == 6 else packed_w)
+            self._wq[id(self.fused_kv)] = (self.fused_kv, torch.cat(kv_scales, dim=0),
+                                           group_for(logical_K), bits)
+        print(f"[dflash] {self._w_mode} weight-only GEMMs enabled ({n} matrices, "
+              f"per-group({self._wq[id(self.fc)][2]}))", flush=True)
 
     def _mm(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """x @ w.t(); Q6 fused dequant-GEMM when w is a packed Q6 tensor.
+        """x @ w.t(); fused weight-only dequant-GEMM when w is a packed tensor.
 
-        Small m (the per-round draft block, q_len <= 16) runs the mtp_q6_gemm
-        kernel: bit-identical to dequant+matmul, ~15-40x faster (the old
-        block-dequant path reconstructed every weight matrix per call --
-        ~270 ms/draft vs ~10 ms, which made q6 drafting slower than the
-        acc-bypass fallback). Large m (context-feed chunks, cold path) keeps
-        block-dequant + cuBLAS: the kernel is capped at m <= 16 and chunking
-        2048 rows through it would be slower than one big fp16 GEMM."""
-        if self._q6_w:
-            e = self._w6.get(id(w))
-            if e is not None:
-                from exllamav2.weight_quant import dequant_q6
-                from exllamav2.ext import exllamav2_ext as ext_c
-                q, s, g = e
-                n = q.shape[0]
-                # x may be 3-D (1, q_len, hidden) in the parallel block pass --
-                # flatten to 2-D for the GEMM, restore the lead dims.
-                shp = x.shape
-                xf = x.reshape(-1, shp[-1]).contiguous()
-                m = xf.shape[0]
-                if m <= 16:
+        Small m (the per-round draft block, q_len <= 16) runs the
+        mtp_{q6,int8,int4}_gemm kernel: bit-identical to dequant+matmul, ~15-40x
+        faster than reconstructing every weight matrix per call (the old
+        block-dequant path cost ~270 ms/draft vs ~10 ms). Large m (context-feed
+        chunks, cold path) keeps block-dequant + cuBLAS: the kernels are capped at
+        m <= 16 and chunking 2048 rows through them would be slower than one big
+        fp16 GEMM."""
+        e = self._wq.get(id(w))
+        if e is not None:
+            from exllamav2.weight_quant import dequant_q6, dequant_int8, dequant_int4
+            from exllamav2.ext import exllamav2_ext as ext_c
+            q, s, g, bits = e
+            n = q.shape[0]
+            # x may be 3-D (1, q_len, hidden) in the parallel block pass --
+            # flatten to 2-D for the GEMM, restore the lead dims.
+            shp = x.shape
+            xf = x.reshape(-1, shp[-1]).contiguous()
+            m = xf.shape[0]
+            if m <= 16:
+                if bits == 6:
                     return ext_c.mtp_q6_gemm(xf, q, s, g).view(*shp[:-1], n)
-                out = torch.empty((m, n), dtype=torch.half, device=x.device)
-                blk = 2048
-                for i in range(0, n, blk):
-                    j = min(i + blk, n)
-                    wb = dequant_q6(q[i:j], s[i:j], g)
-                    out[:, i:j] = xf @ wb.t()
-                    del wb
-                return out.view(*shp[:-1], n)
+                if bits == 8:
+                    return ext_c.mtp_int8_gemm(xf, q, s, g).view(*shp[:-1], n)
+                return ext_c.mtp_int4_gemm(xf, q, s, g).view(*shp[:-1], n)
+            deq = dequant_q6 if bits == 6 else (dequant_int8 if bits == 8 else dequant_int4)
+            out = torch.empty((m, n), dtype=torch.half, device=x.device)
+            blk = 2048
+            for i in range(0, n, blk):
+                j = min(i + blk, n)
+                wb = deq(q[i:j], s[i:j], g)
+                out[:, i:j] = xf @ wb.t()
+                del wb
+            return out.view(*shp[:-1], n)
         return x @ w.t()
 
     def set_head(self, weight: torch.Tensor, padding: int):

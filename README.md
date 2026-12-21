@@ -834,7 +834,13 @@ Qwen3.5/Qwen3.8 drafter** (`mtp_qwen35.py`) and the EAGLE drafter:
   Coarser draft tokens shift more — speculative acceptance keeps the OUTPUT
   distribution exact; only the acceptance rate can move. A/B against int8.
   Applies to **all** drafters (assistant, built-in Qwen3.5/3.8, EAGLE, DFlash) and to
-  the sparse draft head's subset GEMM.
+  the sparse draft head's subset GEMM. DFlash uses per-group schemes (INT8 group 128,
+  Q6/INT4 group 32) on `fc` + the layer projections + `fused_kv`; the per-round draft
+  block (m ≤ 16) runs the fused `mtp_*_gemm` kernel and large-m context-feed chunks use
+  block-dequant + cuBLAS. The conv / selector codebooks / norms stay fp16. Before this
+  was wired, DFlash honored only `q6`/`fp16` and silently fell back to fp16 for
+  `int8`/`int4` (a ~5 GB GPU0 footprint at Muse vocab); `mtp_weights: int4` now quantizes
+  as documented (~2.75 GB GPU0 relief vs fp16, acceptance agree 0.51 vs 0.55).
 - **`EXL2_MTP_INT8_KV`** — **INT8-primary** gathered K/V shadow for the full-attention
   layers: the full-depth fp16 shadow is *replaced* by INT8 + fp16 scales (**~−40% shadow
   VRAM**), gather deltas quantize through a small staging buffer, and clone / RAM-offload
