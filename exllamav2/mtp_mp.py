@@ -780,8 +780,29 @@ def _topk_pair(p, tok, k):
     return (ti.view(1, 1, k).long(), tv.view(1, 1, k).float(), float(p[tok]))
 
 
+def _accept_fast_eligible(st_, row_filters_):
+    """Rows whose whole-window accept probs are outcome-independent (no penalties /
+    exotic modifiers / stateful grammar filters). Shared by the precompute gate and
+    the pre-draft temperature-matched sampling gate so a sampled draft ALWAYS lands
+    on the generalized-q fast path (never the point-mass serial walk)."""
+    if st_ is None:
+        return False
+    if (st_.token_repetition_penalty != 1.0
+            or st_.token_frequency_penalty != 0.0
+            or st_.token_presence_penalty != 0.0
+            or st_.mirostat or st_.xtc_probability > 0.0
+            or st_.dry_multiplier > 0.0 or st_.token_bias is not None
+            or st_.cfg_scale is not None or st_.temperature_last
+            or st_.smoothing_factor > 0.0):
+        return False
+    if row_filters_ and any(not getattr(f, "is_ban_filter", False)
+                            for f in row_filters_):
+        return False
+    return True
+
+
 def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
-                       ban_filters=None, top_k=0):
+                       ban_filters=None, top_k=0, qinfo=None):
     """Dense target probs + CDFs for one row's whole verify window, for the
     penalty-free fast path (probs at row k then do not depend on which earlier
     drafts were accepted, so all W+1 rows can be computed up front -- and in
@@ -850,8 +871,25 @@ def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
     R.copy_(P)
     # Only the W draft rows carry a point mass to remove; row W is the bonus row
     # (sampled from C[W], its residual is never used).
-    R[buf["idx"], torch.tensor(d, dtype=torch.long)] = 0.0
-    s = R.sum(dim=-1, keepdim=True)
+    A = None
+    S = None
+    if qinfo is None:
+        R[buf["idx"], torch.tensor(d, dtype=torch.long)] = 0.0
+        s = R.sum(dim=-1, keepdim=True)
+    else:
+        # Sampled draft: q_k is a distribution over the selector's top-k candidates
+        # (zero elsewhere). Residual = normalize(max(0, p - q_k)); accept threshold
+        # min(1, p(d_k)/q_k(d_k)). Speculative-sampling exact for any q.
+        for k in range(W):
+            cand_k, qd_k, _qc = qinfo[k]
+            R[k, cand_k] -= qd_k
+        R.clamp_(min=0.0)
+        s = R.sum(dim=-1, keepdim=True)
+        A = torch.empty(W, dtype=torch.float32)
+        for k in range(W):
+            _qc = qinfo[k][2]
+            A[k] = min(1.0, float(P[k, d[k]]) / _qc) if _qc > 1e-12 else 1.0
+        S = s[:W].squeeze(-1).clone()
     torch.div(R, s, out=R)
     torch.where(s > 1e-12, R, P, out=R)
     torch.cumsum(R, dim=-1, out=RC)
@@ -867,6 +905,8 @@ def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
             rv = torch.empty(0, top_k, dtype=torch.float32)
             rt = torch.empty(0, top_k, dtype=torch.long)
         tops = (pt, pv, rt, rv)
+    if qinfo is not None:
+        return P, C, RC, tops, A, S
     return P, C, RC, tops
 
 
@@ -1443,9 +1483,37 @@ class MTPMPBatchDriver:
         else:
             base_state = torch.cat([self.rows[r]["last_state"] for r in rows], dim=0)
         _t = self._time.perf_counter()
+        # Temperature-matched draft sampling (DFlash2 selector): rows that will take
+        # the generalized-q fast accept path draft by SAMPLING at the target temp
+        # instead of greedy argmax. Acceptance becomes min(1, p/q) ~ 1-TV(p,q) rather
+        # than p_target(top-1) -- higher at sampling temps; emitted distribution stays
+        # exactly target. Greedy rows (temp 0 / penalties / stateful filters) are
+        # byte-identical to the legacy point-mass path.
+        _temps = None
+        _rngs = None
+        _qinfos = None
+        if getattr(self.drafter, "is_dflash", False) and W > 0:
+            _tl = []
+            _any = False
+            for bi, r in enumerate(rows):
+                st_ = settings_map.get(r)
+                t_ = 0.0
+                if st_ is not None and st_.temperature > 0.0 and _accept_fast_eligible(
+                        st_, filter_map.get(r) if filter_map else None):
+                    t_ = float(st_.temperature)
+                    _any = True
+                _tl.append(t_)
+            if _any:
+                _temps = _tl
+                _rngs = [(lambda r=r: self._row_rand(r)) for r in rows]
         if W > 0:
-            draft = self.drafter.draft_window_batch(
-                base_tok, base_state, list(pos), W)             # (B, W) CPU
+            if _temps is not None:
+                draft, _qinfos = self.drafter.draft_window_batch(
+                    base_tok, base_state, list(pos), W,
+                    temps=_temps, rngs=_rngs, return_qinfo=True)
+            else:
+                draft = self.drafter.draft_window_batch(
+                    base_tok, base_state, list(pos), W)         # (B, W) CPU
         else:
             draft = torch.zeros((len(rows), 0), dtype=torch.long)
         _draft_dt = self._time.perf_counter() - _t
@@ -1573,44 +1641,30 @@ class MTPMPBatchDriver:
         pre = {}
         for bi, r in enumerate(rows):
             st_ = settings_map.get(r)
-            if st_ is None:
-                continue
-            if (st_.token_repetition_penalty != 1.0
-                    or st_.token_frequency_penalty != 0.0
-                    or st_.token_presence_penalty != 0.0
-                    or st_.mirostat or st_.xtc_probability > 0.0
-                    or st_.dry_multiplier > 0.0 or st_.token_bias is not None
-                    or st_.cfg_scale is not None or st_.temperature_last
-                    or st_.smoothing_factor > 0.0):
-                continue
-            # A row carrying grammar filters is STATEFUL: the allowed set at draft k
-            # depends on which drafts were accepted before it, so the whole window
-            # cannot be precomputed. Those rows take the serial walk below.
-            # Ban-only rows (RegexBanFilter) ARE precomputable: position k is only
-            # reached when all earlier drafts were accepted, so its mask is a
-            # pure function of tail + drafts[:k] (see _accept_precompute).
             row_filters_ = filter_map.get(r) if filter_map else None
-            if row_filters_ and any(not getattr(f, "is_ban_filter", False)
-                                    for f in row_filters_):
+            # Same predicate as the pre-draft sampling gate: a sampled draft must
+            # land here (generalized-q residual), never on the point-mass serial walk.
+            if not _accept_fast_eligible(st_, row_filters_):
                 continue
             seq_ = seq_ids_map.get(r)
             if seq_ is None:
                 seq_ = torch.zeros((1, 0), dtype=torch.long)
             ban_ = ban_map.get(r) if ban_map else None
             pre[bi] = (vlogits[bi], st_, seq_, ban_, draft[bi].tolist(), row_filters_,
-                       (top_k_map or {}).get(r, 0))
+                       (top_k_map or {}).get(r, 0),
+                       _qinfos[bi] if _qinfos is not None else None)
         if len(pre) > 1:
             _pool = _get_accept_pool()
             _futs = {bi: _pool.submit(_accept_precompute, vl_, st_, tokenizer, seq_, ban_, d_, W,
-                                      None, bf_, k_)
-                     for bi, (vl_, st_, seq_, ban_, d_, bf_, k_) in pre.items()}
+                                      None, bf_, k_, qi_)
+                     for bi, (vl_, st_, seq_, ban_, d_, bf_, k_, qi_) in pre.items()}
             _tp = self._time.perf_counter()
             pre = {bi: f.result() for bi, f in _futs.items()}
             self.t_pre += self._time.perf_counter() - _tp
         elif len(pre) == 1:
-            bi_, (vl_, st_, seq_, ban_, d_, bf_, k_) = next(iter(pre.items()))
+            bi_, (vl_, st_, seq_, ban_, d_, bf_, k_, qi_) = next(iter(pre.items()))
             _tp = self._time.perf_counter()
-            pre = {bi_: _accept_precompute(vl_, st_, tokenizer, seq_, ban_, d_, W, None, bf_, k_)}
+            pre = {bi_: _accept_precompute(vl_, st_, tokenizer, seq_, ban_, d_, W, None, bf_, k_, qi_)}
             self.t_pre += self._time.perf_counter() - _tp
         for bi, r in enumerate(rows):
             row = self.rows[r]
@@ -1693,13 +1747,20 @@ class MTPMPBatchDriver:
                 # draw on the first rejection, one bonus draw on full acceptance.
                 import random as _random
                 res = pre[bi]
-                P, C, RC, tops_pre = res.result() if hasattr(res, "result") else res
+                _tup = res.result() if hasattr(res, "result") else res
+                if len(_tup) == 6:
+                    P, C, RC, tops_pre, _A, _S = _tup
+                else:
+                    P, C, RC, tops_pre = _tup
+                    _A = _S = None
                 PT, PV, RT, RV = tops_pre if tops_pre is not None else (None,) * 4
                 vocab = vl.shape[-1]
                 m_acc = 0
                 bonus_id = None
                 for k in range(W):
-                    if self._row_rand(r) < float(P[k, d[k]]):
+                    # Sampled draft: accept min(1, p/q) (_A); greedy point mass: p.
+                    _thr = float(_A[k]) if _A is not None else float(P[k, d[k]])
+                    if self._row_rand(r) < _thr:
                         m_acc = k + 1
                         if K:
                             tops_drafts.append(
@@ -1710,9 +1771,10 @@ class MTPMPBatchDriver:
                         RC[k], torch.tensor(self._row_rand(r), dtype=torch.float32)
                     ).item()), vocab - 1)
                     if K:
-                        # Residual prob of the bonus: P with the draft's point mass
-                        # removed, renormalized (the precompute's R row k).
-                        _s = 1.0 - float(P[k, d[k]])
+                        # Residual prob of the bonus: P with the draft's mass removed,
+                        # renormalized (the precompute's R row k; _S = its sum for
+                        # sampled drafts, 1 - p(d_k) for the greedy point mass).
+                        _s = float(_S[k]) if _S is not None else 1.0 - float(P[k, d[k]])
                         _pb = float(P[k, bonus_id])
                         bonus_top = (RT[k:k + 1].view(1, 1, K), RV[k:k + 1].view(1, 1, K),
                                      _pb / _s if _s > 1e-12 else _pb)
@@ -1742,6 +1804,11 @@ class MTPMPBatchDriver:
                 # Serial fallback for penalty/exotic/filtered rows: probs at row k depend
                 # on the accepted drafts appended to the penalty history, and (with a
                 # grammar filter) on the filter state advanced by each accepted token.
+                # INVARIANT: sampled drafts (qinfo) only go to fast-path-eligible rows
+                # (_accept_fast_eligible gates both), so this point-mass walk never sees
+                # a non-greedy q.
+                assert _qinfos is None or _qinfos[bi] is None, \
+                    "sampled draft routed to the point-mass serial accept walk"
                 import random as _random
                 m_acc = 0
                 bonus_id = None

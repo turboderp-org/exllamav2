@@ -958,21 +958,32 @@ class DFlashDrafter:
         # record the active rows for draft_window_batch.
         self._b_rows = list(rows)
 
-    def draft_window_batch(self, base_tok, base_state, pos, window=None):
+    def draft_window_batch(self, base_tok, base_state, pos, window=None,
+                           temps=None, rngs=None, return_qinfo=False):
         """(B, window) CPU drafts. Per-row mode-B draft window (anchor = pending
         bonus at the row frontier). Rows draft sequentially against their own
-        context KV / FlashInfer plan -- correct at any B (B==1 is the scalar path)."""
+        context KV / FlashInfer plan -- correct at any B (B==1 is the scalar path).
+        temps/rngs (per batch index, optional): temperature-matched sampling for
+        DFlash2 selector rows; with return_qinfo the return is (drafts, qinfo_list)
+        where qinfo_list[bi] is the row's [(cand, qdist, q_chosen)] or None (greedy)."""
         if getattr(self, "_tp_enabled", False):
-            return self.draft_window_batch_tp(base_tok, base_state, pos, window)
+            return self.draft_window_batch_tp(base_tok, base_state, pos, window,
+                                              temps=temps, rngs=rngs, return_qinfo=return_qinfo)
         rows = getattr(self, "_b_rows", None) or list(range(base_tok.shape[0]))
         window = self.num_draft_tokens if window is None else int(window)
         out = []
+        qinfos = []
         for bi, r in enumerate(rows):
             self._set_row(r)
-            d, _ = self.draft_window(base_tok[bi:bi + 1], None, int(pos[bi]), window)
+            d, qi = self.draft_window(base_tok[bi:bi + 1], None, int(pos[bi]), window,
+                                      draft_temp=(temps[bi] if temps else 0.0),
+                                      rng=(rngs[bi] if rngs else None),
+                                      return_qinfo=return_qinfo)
             out.append(d)
+            qinfos.append(qi)
         self._set_row(0)
-        return torch.cat(out, dim=0)
+        drafts = torch.cat(out, dim=0)
+        return (drafts, qinfos) if return_qinfo else drafts
 
     def feed_verify_batch(self, rows, vaux, m_acc_list, pos_list, mode_b=True):
         """Post-acceptance aux feed for every row. vaux is (B, W+1, feat) (the
@@ -1170,13 +1181,22 @@ class DFlashDrafter:
             x = residual + m
         return x
 
-    def _selector_walk(self, hidden, logits, anchor, window):
-        """Greedy pairwise path walk (NeMo CandidateSelector.walk, temperature 0).
+    def _selector_walk(self, hidden, logits, anchor, window, draft_temp=0.0, rng=None):
+        """Pairwise path walk (NeMo CandidateSelector.walk).
 
         S_t(a, b) = U_t(b) + <A(a) * H(h_t), B(b)> over the top-k draft candidates;
         position 0's predecessor is the anchor, each later position's predecessor is
-        the token just picked. Deterministic -> rides the driver's greedy-draft accept
-        walk (BUG 104), which makes the emitted stream exactly target-autoregressive.
+        the token just picked.
+
+        draft_temp == 0 (or rng None): GREEDY argmax walk, byte-identical to the
+        legacy path -> rides the driver's point-mass accept walk (BUG 104).
+        draft_temp > 0: SAMPLE each position from softmax(S_t / draft_temp) over the
+        k candidates using the driver's per-row rng (seed-reproducible), and return
+        qinfo = [(cand (k,), qdist (k,), q_chosen)] so the driver can run the exact
+        min(1, p/q) accept + normalize(max(0, p - q)) residual. Emitted distribution
+        is exactly target for ANY q; matching the draft temp to the target temp
+        raises the acceptance RATE at sampling temps (greedy drafts only get
+        p_target(top-1) there).
         hidden (1, q_len, H) post-norm; logits (1, q_len, vocab) transformed.
         """
         h_mask = hidden[0, 1:, :]                       # (W, H)
@@ -1187,17 +1207,29 @@ class DFlashDrafter:
         succ_cb = self.sel_succ_codebook
         pred = int(anchor)
         path = torch.empty(window, dtype = torch.long, device = self.dev)
+        sampling = draft_temp > 0.0 and rng is not None
+        qinfo = [] if sampling else None
         for t in range(window):
             gate = pred_cb[pred].float() * gate_h[t]    # (rank,)
             succ = succ_cb[cand[t]].float()             # (k, rank)
             scores = unary[t] + succ @ gate             # (k,)
-            tok = int(cand[t, int(scores.argmax())])
+            if sampling:
+                q = torch.softmax(scores / draft_temp, dim = -1)
+                u = rng()
+                idx = int(torch.searchsorted(torch.cumsum(q, dim = -1),
+                                             torch.tensor(u, dtype = q.dtype)).item())
+                idx = min(idx, q.numel() - 1)
+                tok = int(cand[t, idx])
+                qinfo.append((cand[t].cpu(), q.cpu(), float(q[idx])))
+            else:
+                tok = int(cand[t, int(scores.argmax())])
             path[t] = tok
             pred = tok
-        return path.view(1, window)
+        return path.view(1, window), qinfo
 
     def draft_window(self, last_token: torch.Tensor, last_state, pos: int,
-                     window: int | None = None, return_logits: bool = False):
+                     window: int | None = None, return_logits: bool = False,
+                     draft_temp: float = 0.0, rng=None, return_qinfo: bool = False):
         """One parallel draft block. Returns ((1, window) CPU ids, None).
 
         ``last_token`` is the anchor (mode B: the pending bonus at ``pos``;
@@ -1297,14 +1329,18 @@ class DFlashDrafter:
                 logits[:, :, -self.head_padding:] = -65504.
         # Mask positions only: row 0 is the anchor (already decided).
         if self.is_dflash2:
-            # Pairwise greedy path walk; the anchor (row 0 token) is position 0's
-            # predecessor. x is the post-final-norm hidden state.
-            draft = self._selector_walk(x, logits, int(last_token.item()), window)
+            # Pairwise path walk; the anchor (row 0 token) is position 0's
+            # predecessor. x is the post-final-norm hidden state. draft_temp>0 +
+            # rng -> temperature-matched sampling with qinfo for the driver's
+            # min(1,p/q) accept; greedy otherwise (byte-identical legacy).
+            draft, qinfo = self._selector_walk(x, logits, int(last_token.item()), window,
+                                               draft_temp=draft_temp, rng=rng)
         else:
             draft = logits[0, 1:, :].argmax(dim = -1).view(1, window)
             if use_sparse:
                 draft = self.sparse.map_ids(draft)
-        return draft.cpu(), None
+            qinfo = None
+        return (draft.cpu(), qinfo) if return_qinfo else (draft.cpu(), None)
 
     # ------------------------------------------------------------------ sparse head lifecycle
 
@@ -1438,7 +1474,8 @@ class DFlashDrafter:
                                      self._tp_split, self.vocab_size, hl.device)
 
     # ---- TP draft ----
-    def draft_window_tp(self, last_token, pos, window):
+    def draft_window_tp(self, last_token, pos, window,
+                        draft_temp: float = 0.0, rng=None, return_qinfo: bool = False):
         import torch.distributed as dist
         st = self._tp_st
         st["cur_row"] = self._cur_row
@@ -1462,21 +1499,29 @@ class DFlashDrafter:
                 logits = logits * self.output_multiplier
             if self.softcap:
                 ext_c.softcap_(logits, float(self.softcap))
-            draft = self._selector_walk(x, logits, anchor, window)
+            draft, qinfo = self._selector_walk(x, logits, anchor, window,
+                                               draft_temp=draft_temp, rng=rng)
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
-        return draft.cpu(), None
+        return (draft.cpu(), qinfo) if return_qinfo else (draft.cpu(), None)
 
-    def draft_window_batch_tp(self, base_tok, base_state, pos, window=None):
+    def draft_window_batch_tp(self, base_tok, base_state, pos, window=None,
+                              temps=None, rngs=None, return_qinfo=False):
         rows = getattr(self, "_b_rows", None) or list(range(base_tok.shape[0]))
         window = self.num_draft_tokens if window is None else int(window)
         out = []
+        qinfos = []
         for bi, r in enumerate(rows):
             self._set_row(r)
-            d, _ = self.draft_window_tp(base_tok[bi:bi + 1], int(pos[bi]), window)
+            d, qi = self.draft_window_tp(base_tok[bi:bi + 1], int(pos[bi]), window,
+                                         draft_temp=(temps[bi] if temps else 0.0),
+                                         rng=(rngs[bi] if rngs else None),
+                                         return_qinfo=return_qinfo)
             out.append(d)
+            qinfos.append(qi)
         self._set_row(0)
-        return torch.cat(out, dim=0)
+        drafts = torch.cat(out, dim=0)
+        return (drafts, qinfos) if return_qinfo else drafts
 
     # ---- TP feed (replicated fc + broadcast aux; head-local fused_kv shard) ----
     def feed_context_tp(self, aux, p0):
