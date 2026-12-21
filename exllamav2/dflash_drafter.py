@@ -278,7 +278,8 @@ class DFlashDrafter:
         # DFlash2 nests rope_theta under rope_parameters; v1 keeps it top-level.
         _rp = cfg.get("rope_parameters", {}) or {}
         self.rope_theta = float(cfg.get("rope_theta", _rp.get("rope_theta", _DFLASH_ROPE_THETA)))
-        # The target's softcap governs the borrowed head (DFlash2 config omits it).
+        # v1 DFlash: the target's softcap governs the borrowed head. DFlash2 overrides
+        # this below (its reference calls the bare, unscaled head).
         self.softcap = cfg.get("final_logit_softcapping",
                                getattr(self.tcfg, "final_logit_softcapping", _DFLASH_SOFTCAP))
         self.sm_scale = self.head_dim ** -0.5
@@ -293,11 +294,24 @@ class DFlashDrafter:
         self.conv_group_size = int(dc.get("conv_group_size", 16))
         self.selector_rank = int(dc.get("selector_rank", 256))
         self.selector_top_k = int(dc.get("selector_top_k", 16))
-        # The draft is trained against the target's TRANSFORMED logits (output_multiplier
-        # then softcap); both must be applied to the borrowed head. v1 targets have no
+        # v1 DFlash drafts against the target's TRANSFORMED logits (output_multiplier
+        # then softcap); both are applied to the borrowed head. v1 targets have no
         # output_multiplier (1.0). Read from the target config.
         self.output_multiplier = float(getattr(self.tcfg, "output_multiplier", 1.0) or 1.0)
         if self.is_dflash2:
+            # DFlash2's reference drafter calls bare target.lm_head (unscaled linear
+            # logits) unless its OWN config declares output_multiplier /
+            # final_logit_softcapping. Muse-Glimmer folds 0.196 + softcap-20 into the
+            # target head; applying them compresses the unary logits ~5.1x against the
+            # selector's UNSCALED pairwise scores, so candidate selection degrades
+            # (exllamav3 PR 803: +28-63% decode on Muse Glimmer 1.5). The assistant
+            # config declares neither -> raw logits feed the selector.
+            _dm = float(dc.get("output_multiplier", cfg.get("output_multiplier", 1.0)) or 1.0)
+            _dcap = float(dc.get("final_logit_softcapping",
+                                 cfg.get("final_logit_softcapping", 0.0)) or 0.0)
+            if _dm == 1.0 and _dcap == 0.0 and self.output_multiplier != 1.0:
+                self.output_multiplier = 1.0
+                self.softcap = 0.0
             assert self.hidden_size % self.conv_group_size == 0, \
                 "DFlash2 hidden_size must be divisible by conv_group_size"
             # The pairwise selector indexes the full vocabulary; a sparse head subset
@@ -1221,8 +1235,9 @@ class DFlashDrafter:
             logits = self.sparse.logits(x)            # (1, q_len, columns)
         else:
             logits = self._head_logits(x)             # (1, q_len, vocab)
-            # DFlash2: the draft is trained against the target's transformed logits
-            # (output_multiplier then softcap); apply both before the selector walk.
+            # Config-driven logits transforms before the selector walk: v1 DFlash
+            # applies the target's softcap; DFlash2 normally runs RAW (PR 803 gate
+            # in _read_config) so unary scores match the unscaled pairwise term.
             if self.output_multiplier != 1.0:
                 logits = logits * self.output_multiplier
             if self.softcap:

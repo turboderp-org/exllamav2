@@ -23,7 +23,10 @@ import torch
 
 MD = os.environ.get("DFLASH_MODEL_DIR", "models/Muse-Glimmer-1.5-30B-EXL25-6U-HB16")
 DRAFT = os.environ.get("DFLASH_DRAFT_DIR", "weights/Muse-Glimmer-1.5-30B-assistant")
-MAXSEQ = 4096
+MAXSEQ = int(os.environ.get("DFLASH_MAXSEQ", "4096"))
+W = int(os.environ.get("DFLASH_NUM_TOKENS", "7"))
+ROUNDS = int(os.environ.get("DFLASH_ROUNDS", "80"))
+PROMPT = os.environ.get("DFLASH_PROMPT", "Hello, how are you today?")
 SPLIT = [20.0, 22.0, 22.0, 22.0]
 BUDGET = len(sys.argv) > 1 and sys.argv[1] == "budget"
 
@@ -42,19 +45,19 @@ def main():
     tok = ExLlamaV2Tokenizer(c)
     pg = TPProcessGroup(MD, SPLIT, MAXSEQ, MAXSEQ, "ExLlamaV2Cache_SWA", max_batch=4)
     pg.start()
-    drafter = DFlashDrafter(pg, DRAFT, device=0, num_draft_tokens=7)
+    drafter = DFlashDrafter(pg, DRAFT, device=0, num_draft_tokens=W)
     pg.enable_mtp(drafter, drafter.num_draft_tokens)
     drv = MTPMPBatchDriver(pg, drafter, window=drafter.num_draft_tokens, heal=False)
     print("[batch-repro] loaded", flush=True)
 
-    enc = tok.encode("Hello, how are you today?")
+    enc = tok.encode(PROMPT)
     if hasattr(enc, "tolist"):
         enc = enc.view(-1).tolist()
     ids = torch.tensor([[200000] + list(enc)], dtype=torch.long)
     n = ids.shape[-1]
 
     settings = ExLlamaV2Sampler.Settings()
-    settings.temperature = 0.7
+    settings.temperature = float(os.environ.get("DFLASH_TEMP", "0.7"))
     settings.top_p = 0.9
     settings.top_k = 64
     if BUDGET:
@@ -75,7 +78,7 @@ def main():
     print("[batch-repro] begin_row done ctx_len=%d" % drafter._ctx_len[0], flush=True)
 
     out = []
-    for _ in range(80):
+    for _ in range(ROUNDS):
         bursts = drv.step_batch([0], {0: settings}, tok, {0: seq_ids})
         ts = bursts.get(0, [])
         if not ts:
@@ -83,9 +86,13 @@ def main():
         out.extend(ts)
         seq_ids = torch.cat([seq_ids, torch.tensor([ts], dtype=torch.long)], dim=-1)
     st = drv.stats() if hasattr(drv, "stats") else {}
-    print("[batch-repro] rounds=%s acc=%s emitted=%s"
-          % (getattr(drv, "mtp_rounds", "?"), getattr(drv, "mtp_acc", "?"),
-             len(out)), flush=True)
+    _r = getattr(drv, "mtp_rounds", 0) or 0
+    _agree = (drv.draft_agree_sum / drv.draft_agree_n
+              if getattr(drv, "draft_agree_n", 0) else 0.0)
+    print("[batch-repro] rounds=%s acc=%s emitted=%s acc/round=%.3f emit/round=%.3f agree=%.3f"
+          % (_r, getattr(drv, "mtp_acc", "?"), len(out),
+             (getattr(drv, "mtp_acc", 0) / _r) if _r else 0.0,
+             len(out) / _r if _r else 0.0, _agree), flush=True)
     print("[batch-repro] TEXT:", tok.decode(torch.tensor([out]))[0], flush=True)
     pg.close()
     print("[batch-repro] CLOSED", flush=True)
