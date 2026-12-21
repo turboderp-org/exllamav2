@@ -738,12 +738,16 @@ class DFlashDrafter:
 
     def reset(self):
         """New lineage: drop all context (buffers kept; length bookkeeping only)."""
+        if getattr(self, "_tp_enabled", False):
+            self.reset_tp(self._cur_row)
         self.ctx_len = 0
         self._last_aux = None
 
     def trim(self, n: int):
         """Rewind the context length to at most n (distributed rewind / cache trim).
         K/V beyond the length is never read; the next feed overwrites it."""
+        if getattr(self, "_tp_enabled", False):
+            self.trim_tp(self._cur_row, n)
         if n < self.ctx_len:
             self._last_aux = None
         self.ctx_len = min(self.ctx_len, n)
@@ -757,6 +761,8 @@ class DFlashDrafter:
         Overwrites are allowed (p0 <= ctx_len): the heal re-commit and the mode-A
         anchor re-feed rewrite already-committed positions.
         """
+        if getattr(self, "_tp_enabled", False):
+            return self.feed_context_tp(aux, p0)
         assert self.k_cache is not None, "alloc_kv before feed_context"
         assert aux.shape[-1] == len(self.target_layer_ids) * self.hidden_size
         rows = aux.shape[0]
@@ -840,6 +846,11 @@ class DFlashDrafter:
     def clone_context_row(self, src: int, dst: int, n: int):
         """Cross-slot prompt-cache clone: copy src row's draft context [0, n) to
         dst (the target KV is cloned separately by clone_row)."""
+        if getattr(self, "_tp_enabled", False):
+            if src == dst:
+                self.trim_row(dst, n)
+                return
+            return self.clone_context_row_tp(src, dst, n)
         if src == dst:
             self.trim_row(dst, n)
             return
@@ -870,6 +881,8 @@ class DFlashDrafter:
         (per-layer K/V + int8 scales + the mode-A anchor aux row). Master-local
         (the drafter runs on the master alone), travels in the bundle's master
         payload like the built-in MTP row. Returns None when the row is empty."""
+        if getattr(self, "_tp_enabled", False):
+            return self.export_row_tp(row)
         n = int(self._ctx_len[row])
         if n <= 0 or self._k_store is None:
             return None
@@ -906,6 +919,8 @@ class DFlashDrafter:
     def import_row(self, row: int, bundle, p: int):
         """Cold-tier restore: H2D a exported draft context into this row at
         position p (partial prefixes trim to p). Mirrors clone_context_row."""
+        if getattr(self, "_tp_enabled", False):
+            return self.import_row_tp(row, bundle, p)
         if bundle is None or self._k_store is None:
             self._ctx_len[row] = 0
             self._last_aux_store[row] = None
@@ -947,6 +962,8 @@ class DFlashDrafter:
         """(B, window) CPU drafts. Per-row mode-B draft window (anchor = pending
         bonus at the row frontier). Rows draft sequentially against their own
         context KV / FlashInfer plan -- correct at any B (B==1 is the scalar path)."""
+        if getattr(self, "_tp_enabled", False):
+            return self.draft_window_batch_tp(base_tok, base_state, pos, window)
         rows = getattr(self, "_b_rows", None) or list(range(base_tok.shape[0]))
         window = self.num_draft_tokens if window is None else int(window)
         out = []
@@ -960,6 +977,8 @@ class DFlashDrafter:
     def feed_verify_batch(self, rows, vaux, m_acc_list, pos_list, mode_b=True):
         """Post-acceptance aux feed for every row. vaux is (B, W+1, feat) (the
         batched verify's aux rows); row bi feeds its accepted prefix."""
+        if getattr(self, "_tp_enabled", False):
+            return self.feed_verify_batch_tp(rows, vaux, m_acc_list, pos_list, mode_b)
         if os.environ.get("EXL2_DFLASH_BATCH_DBG") == "1":
             print(f"[dfb] vaux.shape={tuple(vaux.shape)} "
                   f"expected_feat={len(self.target_layer_ids) * self.hidden_size} "
@@ -1187,6 +1206,8 @@ class DFlashDrafter:
         ``pos`` is the ANCHOR's absolute position; the mask queries sit at
         pos+1 .. pos+window and their argmax logits are the drafted tokens.
         """
+        if getattr(self, "_tp_enabled", False):
+            return self.draft_window_tp(last_token, pos, window)
         assert self.k_cache is not None and (self.head is not None or self._head_q is not None), \
             "DFlash drafter not enabled (alloc_kv/set_head)"
         assert pos in (self.ctx_len, self.ctx_len - 1), \
@@ -1321,3 +1342,769 @@ class DFlashDrafter:
         if self.k_cache is not None:
             n += sum(t.numel() for t in self.k_cache) + sum(t.numel() for t in self.v_cache)
         return n * 2
+
+    # ================================================================== TP-sharded
+    # EXL2_DFLASH_TP=1: shard the drafter across the MP ranks (EAGLE-TP template).
+    # Megatron col/row weight shards + head-local KV ring; conv / codebooks / norms /
+    # rope / fc REPLICATED full-H on every rank; the borrowed head is DROPPED -- draft
+    # logits reuse the target's resident vocab-parallel shards (raw, PR-803). Eager
+    # (DFlash drafts eagerly; no graph capture). Master keeps shard 0 only.
+
+    def setup_tp(self, pg):
+        """Shard the drafter weights + KV across the TP ranks and scatter shards
+        1..world-1 to the workers. Opt-in EXL2_DFLASH_TP=1; on any unmet requirement
+        print the reason and stay master-only (byte-unchanged). DFlash2 only (v1 has
+        full-attention layers + a transformed borrowed head -- out of scope)."""
+        self._tp_enabled = False
+        self._tp_st = None
+        # Default ON (user order 2026-12-21). setup_tp falls back to master-only
+        # whenever a requirement is unmet (non-DFlash2, fp16 weights, nq/nkv not
+        # divisible by world, no vocab-parallel head, LoRA head, unaligned row
+        # shards), so the default is safe; EXL2_DFLASH_TP=0 forces master-only.
+        if os.environ.get("EXL2_DFLASH_TP", "1") == "0":
+            return
+        if not self.is_dflash2:
+            print("[dflash] EXL2_DFLASH_TP supports DFlash2 only; staying master-only", flush=True)
+            return
+        if not getattr(pg, "workers", None):
+            print("[dflash] EXL2_DFLASH_TP needs the MP process group; staying master-only", flush=True)
+            return
+        if not self._wq:
+            print("[dflash] EXL2_DFLASH_TP needs quantized weights (int8/int4/q6); staying master-only", flush=True)
+            return
+        world = pg._world_size
+        if self.num_q_heads % world or self.num_kv_heads % world:
+            print(f"[dflash] EXL2_DFLASH_TP needs nq/nkv divisible by world={world}; staying master-only", flush=True)
+            return
+        # Row-parallel (o/down) K shards must be group-aligned for the weight mode
+        # (int8 group 128, int4/q6 group 32). Muse TP4 is aligned (o K=4096->1024,
+        # down K=19968->4992, both %128==0); fall back rather than assert on odd splits.
+        for li in range(self.num_hidden_layers):
+            for attr in ("o_proj", "down"):
+                _q, _s, _g, _b = self._wq[id(getattr(self.layers[li], attr))]
+                _K = _dtp_logical_K(_q.shape[1], _b)
+                for r in range(world):
+                    if (_K * r // world) % _g or (_K * (r + 1) // world) % _g:
+                        print(f"[dflash] EXL2_DFLASH_TP row shard {li}.{attr} K not "
+                              f"group({_g})-aligned for world={world}; staying master-only", flush=True)
+                        return
+        # self.target is the TPProcessGroup, which proxies config/modules/head_layer_idx
+        # but NOT _tp_vocab_head / tp_context -- read those off the underlying model.
+        model = self.target.model
+        head = model.modules[model.head_layer_idx]
+        if not getattr(model, "_tp_vocab_head", False):
+            print("[dflash] EXL2_DFLASH_TP needs the vocab-parallel head (EXL2_TP_VOCAB_HEAD=1); staying master-only", flush=True)
+            return
+        if getattr(head, "lora_head_shards", None):
+            print("[dflash] EXL2_DFLASH_TP incompatible with a trained LoRA head; staying master-only", flush=True)
+            return
+        from exllamav2.tensor_p import BROADCAST_VC
+        self._tp_pg = pg
+        self._tp_world = world
+        self._tp_nq_loc = self.num_q_heads // world
+        self._tp_nkv_loc = self.num_kv_heads // world
+        self._tp_split = sorted(model.tp_context.get_split_full(BROADCAST_VC),
+                                key=lambda t: t[0])
+        # Build per-rank weight shards + the replicated payload from the packed weights.
+        shards, repl = _dflash_tp_build_shards(self, world)
+        cfg = _dflash_tp_cfg(self, world)
+        cfg["split"] = self._tp_split
+        cfg["aux_feat"] = len(self.target_layer_ids) * self.hidden_size
+        # Scatter shards 1..world-1 (CPU tensors over the pipe); master keeps shard 0.
+        for r in range(1, world):
+            payload = ({k: (v[0].detach().cpu(), v[1].detach().cpu(), v[2], v[3])
+                        for k, v in shards[r].items()},
+                       {k: (v.detach().cpu() if torch.is_tensor(v) else
+                            [t.detach().cpu() for t in v]) for k, v in repl.items()},
+                       cfg)
+            pg.workers[r].send("dflash-tp-load", payload)
+        for r in range(1, world):
+            pg.workers[r].recv()
+        # Master: replace its full weights with shard 0 in place (frees the full copies),
+        # drop the borrowed head, re-alloc head-local KV, build the master TP state.
+        _dflash_tp_install_master(self, shards[0], repl, cfg)
+        self._tp_enabled = True
+        print(f"[dflash] TP-sharded drafter enabled (world={world}, "
+              f"nq_loc={self._tp_nq_loc}, nkv_loc={self._tp_nkv_loc}, eager, "
+              f"head reuses target vocab shards)", flush=True)
+
+    def _tp_head_fn(self, out2):
+        head = self.target.modules[self.target.head_layer_idx]
+        return _dflash_head_shard_logits(head, out2)
+
+    def _tp_head_gather(self, hl):
+        from exllamav2.eagle_drafter import _eagle_tp_head_gather
+        return _eagle_tp_head_gather(hl, self._tp_pg.master_ctx["draft_group"],
+                                     self._tp_split, self.vocab_size, hl.device)
+
+    # ---- TP draft ----
+    def draft_window_tp(self, last_token, pos, window):
+        import torch.distributed as dist
+        st = self._tp_st
+        st["cur_row"] = self._cur_row
+        group = st["group"]
+        window = self.num_draft_tokens if window is None else int(window)
+        q_len = window + 1
+        anchor = int(last_token.item())
+        # Trigger the workers to enter the lockstep draft (plan + broadcast recv +
+        # layers + head AG), then run the master's share in the same collective order.
+        self._tp_pg.fanout_dflash_tp_draft(self._cur_row, anchor, pos, window)
+        with torch.inference_mode(False):
+            _dtp_plan_ring(st, pos, q_len)
+            ids = torch.full((1, q_len), self.mask_token_id, dtype=torch.long)
+            ids[0, 0] = anchor
+            x = self._embed(ids).view(1, q_len, self.hidden_size).contiguous()
+            dist.broadcast(x, src=0, group=group)
+            x = _dtp_layers(st, x, pos, q_len)
+            x = _rmsnorm(x, st["final_norm"], self.rms_norm_eps)
+            logits = _dtp_head(st, x)
+            if self.output_multiplier != 1.0:
+                logits = logits * self.output_multiplier
+            if self.softcap:
+                ext_c.softcap_(logits, float(self.softcap))
+            draft = self._selector_walk(x, logits, anchor, window)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+        return draft.cpu(), None
+
+    def draft_window_batch_tp(self, base_tok, base_state, pos, window=None):
+        rows = getattr(self, "_b_rows", None) or list(range(base_tok.shape[0]))
+        window = self.num_draft_tokens if window is None else int(window)
+        out = []
+        for bi, r in enumerate(rows):
+            self._set_row(r)
+            d, _ = self.draft_window_tp(base_tok[bi:bi + 1], int(pos[bi]), window)
+            out.append(d)
+        self._set_row(0)
+        return torch.cat(out, dim=0)
+
+    # ---- TP feed (replicated fc + broadcast aux; head-local fused_kv shard) ----
+    def feed_context_tp(self, aux, p0):
+        import torch.distributed as dist
+        st = self._tp_st
+        st["cur_row"] = self._cur_row
+        group = st["group"]
+        rows = aux.shape[0]
+        if rows == 0:
+            return
+        assert p0 <= self._ctx_len[self._cur_row], "DFlash TP context hole"
+        aux = aux.to(self.dev, dtype=torch.half)
+        self._tp_pg.fanout_dflash_tp_feed(self._cur_row, p0, rows)
+        for s in range(0, rows, _CTX_CHUNK):
+            e = min(s + _CTX_CHUNK, rows)
+            chunk = aux[s:e].contiguous()
+            dist.broadcast(chunk, src=0, group=group)
+            _dtp_feed_chunk(st, chunk, p0 + s, e - s)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+        self._ctx_len[self._cur_row] = p0 + rows
+        self._last_aux_store[self._cur_row] = aux[-1:].to("cpu", dtype=torch.half).clone()
+
+    def feed_verify_tp(self, vaux, m_acc, pos, mode_b):
+        if mode_b:
+            self.feed_context_tp(vaux[: m_acc + 1], pos)
+        else:
+            assert self._last_aux is not None, "DFlash TP mode-A feed needs anchor aux"
+            self.feed_context_tp(torch.cat([self._last_aux, vaux[:m_acc]], dim=0), pos - 1)
+
+    def feed_verify_batch_tp(self, rows, vaux, m_acc_list, pos_list, mode_b=True):
+        for bi, r in enumerate(rows):
+            self._set_row(r)
+            self.feed_verify_tp(vaux[bi], int(m_acc_list[bi]), int(pos_list[bi]), mode_b)
+        self._set_row(0)
+
+    # ---- TP clone / export / import / reset / trim ----
+    def clone_context_row_tp(self, src, dst, n):
+        self._tp_pg.fanout_dflash_tp_clone(src, dst, n)
+        _dtp_clone(self._tp_st, src, dst, n)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+        self._ctx_len[dst] = min(n, self._ctx_len[src])
+        self._last_aux_store[dst] = (self._last_aux_store[src].clone()
+                                     if self._last_aux_store[src] is not None else None)
+
+    def export_row_tp(self, row):
+        n = int(self._ctx_len[row])
+        if n <= 0:
+            return None
+        self._tp_pg.fanout_dflash_tp_export(row, n)
+        local = _dtp_export(self._tp_st, row, n)
+        parts = [local]
+        for rr in range(1, self._tp_world):
+            parts.append(self._tp_pg.workers[rr].recv())
+        # Concatenate the head-local slices along the kv-head dim (rank order) -> full.
+        out = {"ctx_len": n, "last_aux": (self._last_aux_store[row].clone()
+                                         if self._last_aux_store[row] is not None else None)}
+        for key in ("k", "v", "ks", "vs"):
+            if parts[0].get(key) is None:
+                continue
+            out[key] = [torch.cat([p[key][li] for p in parts], dim=1)
+                        for li in range(self.num_hidden_layers)]
+        return out
+
+    def import_row_tp(self, row, bundle, p):
+        if bundle is None:
+            self._tp_pg.fanout_dflash_tp_import(row, p, None)
+            _dtp_import(self._tp_st, row, None, p)
+            for rr in range(1, self._tp_world):
+                self._tp_pg.workers[rr].recv()
+            self._ctx_len[row] = 0
+            self._last_aux_store[row] = None
+            return
+        nl = self._tp_nkv_loc
+        for rr in range(1, self._tp_world):
+            a, b = rr * nl, (rr + 1) * nl
+            slice_b = {"ctx_len": bundle["ctx_len"]}
+            for key in ("k", "v", "ks", "vs"):
+                if bundle.get(key) is not None:
+                    slice_b[key] = [t[:, a:b].contiguous() for t in bundle[key]]
+            self._tp_pg.workers[rr].send("dflash-tp-import", (row, p, slice_b))
+        local_b = {"ctx_len": bundle["ctx_len"]}
+        for key in ("k", "v", "ks", "vs"):
+            if bundle.get(key) is not None:
+                local_b[key] = [t[:, 0:nl].contiguous() for t in bundle[key]]
+        _dtp_import(self._tp_st, row, local_b, p)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+        n = min(int(p), int(bundle["ctx_len"]))
+        self._ctx_len[row] = n
+        if n >= int(bundle["ctx_len"]) and bundle.get("last_aux") is not None:
+            self._last_aux_store[row] = bundle["last_aux"].clone()
+        else:
+            self._last_aux_store[row] = None
+
+    def reset_tp(self, row):
+        self._tp_pg.fanout_dflash_tp_reset(row)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+
+    def trim_tp(self, row, n):
+        self._tp_pg.fanout_dflash_tp_trim(row, n)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+
+
+# ---------------------------------------------------------------------- TP helpers
+# Module-level so the master (setup_tp) and the workers (_worker_dflash_tp_load)
+# build identical state and run the identical forward/feed in NCCL lockstep.
+
+def _dflash_tp_cfg(d, world):
+    return {
+        "H": d.hidden_size, "nq": d.num_q_heads, "nkv": d.num_kv_heads,
+        "hd": d.head_dim, "num_layers": d.num_hidden_layers, "eps": d.rms_norm_eps,
+        "sw": d.sliding_window, "bs": d.block_size, "is_dflash2": d.is_dflash2,
+        "vocab": d.vocab_size, "ring": d._ring, "kv_int8": d._kv_int8,
+        "conv_group_size": d.conv_group_size, "conv_kernel_size": d.conv_kernel_size,
+        "output_multiplier": d.output_multiplier, "softcap": d.softcap,
+        "mask_token_id": d.mask_token_id, "selector_rank": d.selector_rank,
+        "selector_top_k": d.selector_top_k, "world": world,
+        "nq_loc": d.num_q_heads // world, "nkv_loc": d.num_kv_heads // world,
+        "max_batch": d.max_batch, "depth": d.depth,
+    }
+
+
+def _dflash_head_shard_logits(head, out2):
+    """This rank's RAW vocab-shard draft logits -- the borrowed head is a bare
+    matmul (no bias / prescale), so omit head.forward's bias/prescale to match the
+    master-only borrowed head exactly. head_int8 codes == the borrowed int8 head
+    (same group-128 quant of the same fp16 weight)."""
+    if getattr(head, "_head_int8", False):
+        return head.head_int8_matmul(out2)
+    return torch.matmul(out2, head.get_weight_tensor_dq())
+
+
+def _dtp_packed_slice(q, s, grp, bits, ka, kb):
+    """Row-parallel packed-byte slice for logical K range [ka, kb) (group-aligned)."""
+    if bits == 4:
+        return q[:, ka // 2:kb // 2].contiguous(), s[:, ka // grp:kb // grp].contiguous()
+    if bits == 6:
+        return q[:, ka * 3 // 4:kb * 3 // 4].contiguous(), s[:, ka // grp:kb // grp].contiguous()
+    return q[:, ka:kb].contiguous(), s[:, ka // grp:kb // grp].contiguous()
+
+
+def _dtp_logical_K(packed_w, bits):
+    return packed_w * 2 if bits == 4 else (packed_w * 4 // 3 if bits == 6 else packed_w)
+
+
+def _dflash_tp_build_shards(d, world):
+    """Build per-rank weight shards (packed) + the replicated fp16 payload from the
+    drafter's loaded weights. col keys split N; row keys (o/down) split K; fused_kv
+    is head-aligned (local kv heads of every layer). fc stays FULL (replicated)."""
+    nq, nkv, hd, H = d.num_q_heads, d.num_kv_heads, d.head_dim, d.hidden_size
+    L = d.num_hidden_layers
+    nkv_loc = nkv // world
+    col = {"q", "k", "v", "gate", "up"}
+    row = {"o", "down"}
+    # fused_kv head-aligned row indices per rank (logical rows of the full tensor).
+    fk_idx = []
+    for r in range(world):
+        idx = []
+        for li in range(L):
+            kbase = li * 2 * nkv * hd
+            vbase = kbase + nkv * hd
+            # Row order MUST be all-K-local-heads then all-V-local-heads per layer:
+            # _dtp_feed_chunk views the shard output as (rows, L, 2, nkv_loc, hd).
+            # Interleaving K/V per head scrambles the K/V blocks when nkv_loc > 1.
+            for h in range(r * nkv_loc, (r + 1) * nkv_loc):
+                idx.extend(range(kbase + h * hd, kbase + (h + 1) * hd))
+            for h in range(r * nkv_loc, (r + 1) * nkv_loc):
+                idx.extend(range(vbase + h * hd, vbase + (h + 1) * hd))
+        fk_idx.append(torch.tensor(idx, dtype=torch.long))
+    shards = [{} for _ in range(world)]
+    # fc replicated full (packed) -- same on every rank.
+    fcq, fcs, fcg, fcb = d._wq[id(d.fc)]
+    for r in range(world):
+        shards[r]["fc"] = (fcq, fcs, fcg, fcb)
+    # fused_kv head-aligned shard.
+    fkq, fks, fkg, fkb = d._wq[id(d.fused_kv)]
+    for r in range(world):
+        ix = fk_idx[r].to(fkq.device)
+        shards[r]["fused_kv"] = (fkq[ix].contiguous(), fks[ix].contiguous(), fkg, fkb)
+    # per-layer projections.
+    for li in range(L):
+        layer = d.layers[li]
+        for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "gate", "up", "down"):
+            key = attr.split("_")[0]
+            if key == "q_proj":
+                key = "q"
+            w = getattr(layer, attr)
+            q, s, g, b = d._wq[id(w)]
+            N = q.shape[0]
+            K = _dtp_logical_K(q.shape[1], b)
+            short = {"q_proj": "q", "k_proj": "k", "v_proj": "v", "o_proj": "o",
+                     "gate": "gate", "up": "up", "down": "down"}[attr]
+            for r in range(world):
+                if short in col:
+                    a, bb = N * r // world, N * (r + 1) // world
+                    shards[r][f"{li}.{short}"] = (q[a:bb].contiguous(), s[a:bb].contiguous(), g, b)
+                else:
+                    ka, kb = K * r // world, K * (r + 1) // world
+                    assert ka % g == 0 and kb % g == 0, f"DFlash TP row shard {li}.{short} not group-aligned"
+                    sq, ss = _dtp_packed_slice(q, s, g, b, ka, kb)
+                    shards[r][f"{li}.{short}"] = (sq, ss, g, b)
+    repl = {
+        "hidden_norm": d.hidden_norm, "final_norm": d.final_norm,
+        "input_ln": [l.input_ln for l in d.layers],
+        "post_attn_ln": [l.post_attn_ln for l in d.layers],
+        "q_norm": [l.q_norm for l in d.layers],
+        "k_norm": [l.k_norm for l in d.layers],
+        "attn_conv_base": d.attn_conv_base, "attn_conv_proj": d.attn_conv_proj,
+        "mlp_conv_base": d.mlp_conv_base, "mlp_conv_proj": d.mlp_conv_proj,
+        "sel_hidden_proj": d.sel_hidden_proj,
+        "sel_pred_codebook": d.sel_pred_codebook,
+        "sel_succ_codebook": d.sel_succ_codebook,
+        "sin": d._sin, "cos": d._cos,
+    }
+    return shards, repl
+
+
+def dflash_tp_make_state(weights, repl, cfg, dev, rank, group, head_fn, head_gather):
+    """Build one rank's TP state dict: sharded weights + replicated tensors + head-local
+    KV ring + per-rank FlashInfer wrapper + rope + head closures. Used by master and
+    workers identically. weights values are (q,s,grp,bits) on dev; repl tensors on dev."""
+    import flashinfer
+    from exllamav2 import attn_backend
+    C = dict(cfg)
+    C["rank"] = rank
+    nq_loc, nkv_loc, hd = C["nq_loc"], C["nkv_loc"], C["hd"]
+    L, H = C["num_layers"], C["H"]
+    wq = {}
+    layers = []
+    for li in range(L):
+        ld = {}
+        for short in ("q", "k", "v", "o", "gate", "up", "down"):
+            q, s, g, b = weights[f"{li}.{short}"]
+            wq[id(q)] = (q, s, g, b)
+            ld[short] = q
+        ld["input_ln"] = repl["input_ln"][li]
+        ld["post_attn_ln"] = repl["post_attn_ln"][li]
+        layers.append(ld)
+    fcq = weights["fc"][0]
+    wq[id(fcq)] = weights["fc"]
+    fkq = weights["fused_kv"][0]
+    wq[id(fkq)] = weights["fused_kv"]
+    q_norm = [repl["q_norm"][li][rank * nq_loc:(rank + 1) * nq_loc].contiguous() for li in range(L)]
+    k_norm = [repl["k_norm"][li][rank * nkv_loc:(rank + 1) * nkv_loc].contiguous() for li in range(L)]
+    depth, mb = C["depth"], C["max_batch"]
+    ring = C["ring"]
+    kv_int8 = C["kv_int8"]
+    with torch.inference_mode(False):
+        kdt = torch.int8 if kv_int8 else torch.half
+        k_store = [torch.zeros((mb, depth, nkv_loc, hd), dtype=kdt, device=dev) for _ in range(L)]
+        v_store = [torch.zeros((mb, depth, nkv_loc, hd), dtype=kdt, device=dev) for _ in range(L)]
+        k_scale = v_scale = None
+        kv_deq_k = kv_deq_v = None
+        if kv_int8:
+            k_scale = [torch.zeros((mb, depth, nkv_loc, 1), dtype=torch.half, device=dev) for _ in range(L)]
+            v_scale = [torch.zeros((mb, depth, nkv_loc, 1), dtype=torch.half, device=dev) for _ in range(L)]
+            kv_deq_k = torch.zeros((depth, nkv_loc, hd), dtype=torch.half, device=dev)
+            kv_deq_v = torch.zeros((depth, nkv_loc, hd), dtype=torch.half, device=dev)
+        ws = attn_backend.FlashInferPaged._get_workspace(dev)
+        wrap_swa = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+    st = {
+        "layers": layers, "q_norm": q_norm, "k_norm": k_norm,
+        "fc": fcq, "fused_kv": fkq, "wq": wq,
+        "hidden_norm": repl["hidden_norm"], "final_norm": repl["final_norm"],
+        "attn_conv_base": repl["attn_conv_base"], "attn_conv_proj": repl["attn_conv_proj"],
+        "mlp_conv_base": repl["mlp_conv_base"], "mlp_conv_proj": repl["mlp_conv_proj"],
+        "sel_hidden_proj": repl["sel_hidden_proj"],
+        "sel_pred_codebook": repl["sel_pred_codebook"],
+        "sel_succ_codebook": repl["sel_succ_codebook"],
+        "sin": repl["sin"], "cos": repl["cos"],
+        "k_store": k_store, "v_store": v_store, "k_scale": k_scale, "v_scale": v_scale,
+        "kv_deq_k": kv_deq_k, "kv_deq_v": kv_deq_v,
+        "wrap_swa": wrap_swa, "C": C, "group": group, "dev": dev,
+        "head_fn": head_fn, "head_gather": head_gather,
+        "cur_row": 0, "ring_start": 0, "ring_len": 0,
+        "ctx_len": [0] * mb,
+    }
+    return st
+
+
+def _dflash_tp_install_master(d, shard0, repl, cfg):
+    """Replace the master's full weights with shard 0 (freeing the full copies), drop
+    the borrowed head, free the full KV, and build the master TP state."""
+    # Free full packed weights not kept (the shard tensors are new contiguous copies).
+    d._wq = {}
+    for li in range(d.num_hidden_layers):
+        for attr, short in (("q_proj", "q"), ("k_proj", "k"), ("v_proj", "v"),
+                            ("o_proj", "o"), ("gate", "gate"), ("up", "up"), ("down", "down")):
+            setattr(d.layers[li], attr, shard0[f"{li}.{short}"][0])
+    d.fc = shard0["fc"][0]
+    d.fused_kv = shard0["fused_kv"][0]
+    # Drop the borrowed head copy (draft logits reuse the target vocab shards).
+    d.head = None
+    d._head_q = None
+    d._head_s = None
+    # Free the full-head KV stores; the TP state allocs head-local ones.
+    d._k_store = None
+    d._v_store = None
+    d._k_scale = None
+    d._v_scale = None
+    d._kv_deq_k = None
+    d._kv_deq_v = None
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    group = d._tp_pg.master_ctx["draft_group"]
+    weights = {k: (v[0].to(d.dev), v[1].to(d.dev), v[2], v[3]) for k, v in shard0.items()}
+    repl_dev = {k: (v.to(d.dev) if torch.is_tensor(v) else [t.to(d.dev) for t in v])
+                for k, v in repl.items()}
+    d._tp_st = dflash_tp_make_state(weights, repl_dev, cfg, d.dev, 0, group,
+                                    d._tp_head_fn, d._tp_head_gather)
+    # Keep the drafter's row/ctx bookkeeping usable; KV now lives in the TP state.
+    d._tp_st["cur_row"] = d._cur_row
+
+
+def _dtp_mm(st, x, w, f32=False):
+    e = st["wq"].get(id(w))
+    if e is None:
+        return x @ w.t()
+    from exllamav2.weight_quant import dequant_q6, dequant_int8, dequant_int4
+    q, s, g, bits = e
+    n = q.shape[0]
+    shp = x.shape
+    xf = x.reshape(-1, shp[-1]).contiguous()
+    m = xf.shape[0]
+    if m <= 16:
+        if f32:
+            if bits == 6:
+                return ext_c.mtp_q6_gemm_f32(xf, q, s, g).view(*shp[:-1], n)
+            if bits == 8:
+                return ext_c.mtp_int8_gemm_f32(xf, q, s, g).view(*shp[:-1], n)
+            return ext_c.mtp_int4_gemm_f32(xf, q, s, g).view(*shp[:-1], n)
+        if bits == 6:
+            return ext_c.mtp_q6_gemm(xf, q, s, g).view(*shp[:-1], n)
+        if bits == 8:
+            return ext_c.mtp_int8_gemm(xf, q, s, g).view(*shp[:-1], n)
+        return ext_c.mtp_int4_gemm(xf, q, s, g).view(*shp[:-1], n)
+    deq = dequant_q6 if bits == 6 else (dequant_int8 if bits == 8 else dequant_int4)
+    out = torch.empty((m, n), dtype=torch.half, device=x.device)
+    blk = 2048
+    for i in range(0, n, blk):
+        j = min(i + blk, n)
+        wb = deq(q[i:j], s[i:j], g)
+        out[:, i:j] = xf @ wb.t()
+        del wb
+    return out.view(*shp[:-1], n)
+
+
+def _dtp_ar(x, group):
+    import torch.distributed as dist
+    dist.all_reduce(x, op=dist.ReduceOp.SUM, group=group)
+    return x
+
+
+def _dtp_rope(st, x, pos, num_heads):
+    rows = x.shape[1]
+    ext_c.rope_(x.view(1, rows * num_heads, st["C"]["hd"]),
+                st["sin"], st["cos"], pos, num_heads, st["C"]["hd"], none_tensor, True)
+
+
+def _dtp_grouped_convolve(st, x, base_k, dyn, block_size):
+    q_len, H = x.shape[1], x.shape[2]
+    cg = st["C"]["conv_group_size"]
+    groups = H // cg
+    kernel = st["C"]["conv_kernel_size"]
+    xf = x.float().view(q_len, groups, cg)
+    basef = base_k.float().view(kernel, groups, cg)
+    dynf = dyn.float().view(q_len, kernel, groups)
+    out = torch.zeros_like(xf)
+    t_idx = torch.arange(q_len, device=x.device)
+    within = t_idx % block_size
+    for offset in range(kernel):
+        coef = basef[offset].unsqueeze(0) + dynf[:, offset, :].unsqueeze(-1)
+        if offset == 0:
+            shifted = xf
+        else:
+            shifted = torch.zeros_like(xf)
+            valid = within >= offset
+            shifted[valid] = xf[(t_idx - offset)[valid]]
+        out = out + coef * shifted
+    return out.view(1, q_len, H).to(x.dtype)
+
+
+def _dtp_conv_prepare(st, x, base, proj, block_size):
+    q_len, H = x.shape[1], x.shape[2]
+    groups = H // st["C"]["conv_group_size"]
+    kernel = st["C"]["conv_kernel_size"]
+    dyn = _dtp_mm(st, x.view(q_len, H), proj).view(1, q_len, 2, kernel, groups)
+    convolved = _dtp_grouped_convolve(st, x, base[0], dyn[..., 0, :, :], block_size)
+    return convolved, dyn[..., 1, :, :]
+
+
+def _dtp_conv_finish(st, x, post_dyn, base, block_size):
+    return _dtp_grouped_convolve(st, x, base[1], post_dyn, block_size)
+
+
+def _dtp_kv_quant_store(st, li, k, v, p0, rows):
+    r = st["cur_row"]
+    ring = st["C"]["ring"]
+    ks = k.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+    vs = v.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+    kq = torch.round(k / ks).clamp_(-127, 127).to(torch.int8)
+    vq = torch.round(v / vs).clamp_(-127, 127).to(torch.int8)
+    if ring:
+        idx = torch.arange(p0, p0 + rows, device=st["dev"]) % ring
+        st["k_store"][li][r, idx] = kq
+        st["v_store"][li][r, idx] = vq
+        st["k_scale"][li][r, idx] = ks
+        st["v_scale"][li][r, idx] = vs
+    else:
+        st["k_store"][li][r, p0:p0 + rows].copy_(kq)
+        st["v_store"][li][r, p0:p0 + rows].copy_(vq)
+        st["k_scale"][li][r, p0:p0 + rows].copy_(ks)
+        st["v_scale"][li][r, p0:p0 + rows].copy_(vs)
+
+
+def _dtp_deq_ring(st, li, start, length):
+    r = st["cur_row"]
+    ring = st["C"]["ring"]
+    nkv_loc, hd = st["C"]["nkv_loc"], st["C"]["hd"]
+    idx = torch.arange(start, start + length, device=st["dev"]) % ring
+    st["kv_deq_k"][:length].copy_(st["k_store"][li][r, idx].half() * st["k_scale"][li][r, idx])
+    st["kv_deq_v"][:length].copy_(st["v_store"][li][r, idx].half() * st["v_scale"][li][r, idx])
+    return (st["kv_deq_k"].view(-1, 1, nkv_loc, hd), st["kv_deq_v"].view(-1, 1, nkv_loc, hd))
+
+
+def _dtp_plan_ring(st, pos, q_len):
+    C = st["C"]
+    ring = C["ring"]
+    nq_loc, nkv_loc, hd = C["nq_loc"], C["nkv_loc"], C["hd"]
+    if ring:
+        start = max(0, pos - (C["sw"] - 1))
+        length = pos + q_len - start
+        st["ring_start"] = start
+        st["ring_len"] = length
+        phys = (torch.arange(start, start + length, device=st["dev"], dtype=torch.int64) % ring).to(torch.int32)
+        ridx = torch.arange(length, dtype=torch.int32, device=st["dev"]) if C["kv_int8"] else phys
+        pages = length
+        indptr = torch.tensor([0, pages], dtype=torch.int32, device=st["dev"])
+        indices = ridx
+        lpl = torch.ones(1, dtype=torch.int32, device=st["dev"])
+        page_size = 1
+    else:
+        kv_len = pos + q_len
+        pages = (kv_len + _PAGE - 1) // _PAGE
+        indptr = torch.tensor([0, pages], dtype=torch.int32, device=st["dev"])
+        indices = torch.arange(pages, dtype=torch.int32, device=st["dev"])
+        lpl = torch.tensor([kv_len - (pages - 1) * _PAGE], dtype=torch.int32, device=st["dev"])
+        page_size = _PAGE
+    qo_indptr = torch.tensor([0, q_len], dtype=torch.int32, device=st["dev"])
+    st["wrap_swa"].plan(
+        qo_indptr=qo_indptr, paged_kv_indptr=indptr, paged_kv_indices=indices,
+        paged_kv_last_page_len=lpl, num_qo_heads=nq_loc, num_kv_heads=nkv_loc,
+        head_dim_qk=hd, page_size=page_size, causal=False, pos_encoding_mode="NONE",
+        window_left=C["sw"] - 1, logits_soft_cap=None, sm_scale=hd ** -0.5,
+        q_data_type=torch.half, kv_data_type=torch.half)
+
+
+def _dtp_store_block(st, li, k, v, pos, q_len):
+    """Write the block (noise) K/V into the head-local ring/cache (mirrors _draft2_layers)."""
+    C = st["C"]
+    ring = C["ring"]
+    nkv_loc, hd = C["nkv_loc"], C["hd"]
+    r = st["cur_row"]
+    if ring:
+        bidx = torch.arange(pos, pos + q_len, device=st["dev"]) % ring
+        if C["kv_int8"]:
+            _dtp_kv_quant_store(st, li, k.view(q_len, nkv_loc, hd), v.view(q_len, nkv_loc, hd), pos, q_len)
+            return _dtp_deq_ring(st, li, st["ring_start"], st["ring_len"])
+        st["k_store"][li][r, bidx] = k.view(q_len, nkv_loc, hd)
+        st["v_store"][li][r, bidx] = v.view(q_len, nkv_loc, hd)
+        return (st["k_store"][li][r].view(-1, 1, nkv_loc, hd), st["v_store"][li][r].view(-1, 1, nkv_loc, hd))
+    if C["kv_int8"]:
+        _dtp_kv_quant_store(st, li, k.view(q_len, nkv_loc, hd), v.view(q_len, nkv_loc, hd), pos, q_len)
+        n = pos + q_len
+        st["kv_deq_k"][:n].copy_(st["k_store"][li][r, :n].half() * st["k_scale"][li][r, :n])
+        st["kv_deq_v"][:n].copy_(st["v_store"][li][r, :n].half() * st["v_scale"][li][r, :n])
+        return (st["kv_deq_k"].view(-1, _PAGE, nkv_loc, hd), st["kv_deq_v"].view(-1, _PAGE, nkv_loc, hd))
+    st["k_store"][li][r, pos:pos + q_len].copy_(k.view(q_len, nkv_loc, hd))
+    st["v_store"][li][r, pos:pos + q_len].copy_(v.view(q_len, nkv_loc, hd))
+    return (st["k_store"][li][r].view(-1, _PAGE, nkv_loc, hd), st["v_store"][li][r].view(-1, _PAGE, nkv_loc, hd))
+
+
+def _dtp_layers(st, x, pos, q_len):
+    """TP-sharded DFlash2 block forward, run in NCCL lockstep on every rank. Replicated
+    conv/norms on full-H x; col-shard q/k/v/gate/up; head-local attention; row-shard
+    o/down + allreduce (fp32 partials). Returns post-layer hidden (1, q_len, H)."""
+    C = st["C"]
+    group = st["group"]
+    nq_loc, nkv_loc, hd = C["nq_loc"], C["nkv_loc"], C["hd"]
+    eps = C["eps"]
+    bs = C["bs"]
+    for li, layer in enumerate(st["layers"]):
+        residual = x
+        y = _rmsnorm(x, layer["input_ln"], eps)
+        y, attn_dyn = _dtp_conv_prepare(st, y, st["attn_conv_base"][li], st["attn_conv_proj"][li], bs)
+        q = _dtp_mm(st, y, layer["q"]).view(1, q_len, nq_loc, hd)
+        _head_rmsnorm(q, st["q_norm"][li], eps)
+        _dtp_rope(st, q, pos, nq_loc)
+        k = _dtp_mm(st, y, layer["k"]).view(1, q_len, nkv_loc, hd)
+        _head_rmsnorm(k, st["k_norm"][li], eps)
+        _dtp_rope(st, k, pos, nkv_loc)
+        v = _dtp_mm(st, y, layer["v"]).view(1, q_len, nkv_loc, hd)
+        k_pages, v_pages = _dtp_store_block(st, li, k, v, pos, q_len)
+        out = st["wrap_swa"].run(q.view(q_len, nq_loc, hd), (k_pages, v_pages))
+        a = _dtp_mm(st, out.view(1, q_len, nq_loc * hd), layer["o"], f32=True)
+        a = _dtp_ar(a, group).half()
+        a = _dtp_conv_finish(st, a, attn_dyn, st["attn_conv_base"][li], bs)
+        x = residual + a
+        residual = x
+        y = _rmsnorm(x, layer["post_attn_ln"], eps)
+        y, mlp_dyn = _dtp_conv_prepare(st, y, st["mlp_conv_base"][li], st["mlp_conv_proj"][li], bs)
+        g = _dtp_mm(st, y, layer["gate"])
+        u = _dtp_mm(st, y, layer["up"])
+        inter = F.silu(g) * u
+        m = _dtp_mm(st, inter, layer["down"], f32=True)
+        m = _dtp_ar(m, group).half()
+        m = _dtp_conv_finish(st, m, mlp_dyn, st["mlp_conv_base"][li], bs)
+        x = residual + m
+    return x
+
+
+def _dtp_head(st, x):
+    hl = st["head_fn"](x.reshape(-1, st["C"]["H"]))
+    full = st["head_gather"](hl)
+    return full.view(1, x.shape[1], st["C"]["vocab"])
+
+
+def _dtp_feed_chunk(st, aux, p0, rows):
+    """Replicated fc + head-local fused_kv shard -> head-local KV store. aux (rows, nft*H)
+    full (broadcast). Mirrors feed_context's chunk body, head-sliced."""
+    C = st["C"]
+    nkv_loc, hd = C["nkv_loc"], C["hd"]
+    L = C["num_layers"]
+    eps = C["eps"]
+    ring = C["ring"]
+    r = st["cur_row"]
+    fused = _rmsnorm(_dtp_mm(st, aux, st["fc"]), st["hidden_norm"], eps)
+    kv = _dtp_mm(st, fused, st["fused_kv"]).view(rows, L, 2, nkv_loc, hd)
+    for li in range(L):
+        k = kv[:, li, 0].contiguous()
+        _head_rmsnorm(k, st["k_norm"][li], eps)
+        _dtp_rope(st, k.view(1, rows, nkv_loc, hd), p0, nkv_loc)
+        v = kv[:, li, 1]
+        if C["kv_int8"]:
+            _dtp_kv_quant_store(st, li, k, v, p0, rows)
+        elif ring:
+            idx = torch.arange(p0, p0 + rows, device=st["dev"]) % ring
+            st["k_store"][li][r, idx] = k
+            st["v_store"][li][r, idx] = v
+        else:
+            st["k_store"][li][r, p0:p0 + rows].copy_(k)
+            st["v_store"][li][r, p0:p0 + rows].copy_(v)
+
+
+def _dtp_clone(st, src, dst, n):
+    C = st["C"]
+    ring = C["ring"]
+    L = C["num_layers"]
+    if src == dst:
+        return
+    if ring:
+        take = min(n, ring)
+        idx = torch.arange(n - take, n, device=st["dev"]) % ring
+        for li in range(L):
+            st["k_store"][li][dst, idx] = st["k_store"][li][src, idx]
+            st["v_store"][li][dst, idx] = st["v_store"][li][src, idx]
+            if C["kv_int8"]:
+                st["k_scale"][li][dst, idx] = st["k_scale"][li][src, idx]
+                st["v_scale"][li][dst, idx] = st["v_scale"][li][src, idx]
+    else:
+        for li in range(L):
+            st["k_store"][li][dst, :n].copy_(st["k_store"][li][src, :n])
+            st["v_store"][li][dst, :n].copy_(st["v_store"][li][src, :n])
+            if C["kv_int8"]:
+                st["k_scale"][li][dst, :n].copy_(st["k_scale"][li][src, :n])
+                st["v_scale"][li][dst, :n].copy_(st["v_scale"][li][src, :n])
+
+
+def _dtp_export(st, row, n):
+    C = st["C"]
+    ring = C["ring"]
+    L = C["num_layers"]
+    if ring:
+        take = min(n, ring)
+        idx = torch.arange(n - take, n, device=st["dev"]) % ring
+        k = [st["k_store"][li][row, idx].detach().cpu() for li in range(L)]
+        v = [st["v_store"][li][row, idx].detach().cpu() for li in range(L)]
+        ks = ([st["k_scale"][li][row, idx].detach().cpu() for li in range(L)] if C["kv_int8"] else None)
+        vs = ([st["v_scale"][li][row, idx].detach().cpu() for li in range(L)] if C["kv_int8"] else None)
+    else:
+        k = [st["k_store"][li][row, :n].detach().cpu() for li in range(L)]
+        v = [st["v_store"][li][row, :n].detach().cpu() for li in range(L)]
+        ks = ([st["k_scale"][li][row, :n].detach().cpu() for li in range(L)] if C["kv_int8"] else None)
+        vs = ([st["v_scale"][li][row, :n].detach().cpu() for li in range(L)] if C["kv_int8"] else None)
+    out = {"k": k, "v": v}
+    if C["kv_int8"]:
+        out["ks"] = ks
+        out["vs"] = vs
+    return out
+
+
+def _dtp_import(st, row, bundle, p):
+    C = st["C"]
+    if bundle is None:
+        return
+    n = min(int(p), int(bundle["ctx_len"]))
+    ring = C["ring"]
+    L = C["num_layers"]
+    if ring:
+        take_b = bundle["k"][0].shape[0]
+        base = int(bundle["ctx_len"]) - take_b
+        keep = max(0, min(n - base, take_b))
+        idx = torch.arange(base, base + keep, device=st["dev"]) % ring
+        for li in range(L):
+            st["k_store"][li][row, idx] = bundle["k"][li][:keep].to(st["dev"], non_blocking=True)
+            st["v_store"][li][row, idx] = bundle["v"][li][:keep].to(st["dev"], non_blocking=True)
+            if C["kv_int8"]:
+                st["k_scale"][li][row, idx] = bundle["ks"][li][:keep].to(st["dev"], non_blocking=True)
+                st["v_scale"][li][row, idx] = bundle["vs"][li][:keep].to(st["dev"], non_blocking=True)
+    else:
+        for li in range(L):
+            st["k_store"][li][row, :n].copy_(bundle["k"][li][:n].to(st["dev"], non_blocking=True))
+            st["v_store"][li][row, :n].copy_(bundle["v"][li][:n].to(st["dev"], non_blocking=True))
+            if C["kv_int8"]:
+                st["k_scale"][li][row, :n].copy_(bundle["ks"][li][:n].to(st["dev"], non_blocking=True))
+                st["v_scale"][li][row, :n].copy_(bundle["vs"][li][:n].to(st["dev"], non_blocking=True))

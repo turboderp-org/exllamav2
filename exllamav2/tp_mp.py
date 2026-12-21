@@ -156,17 +156,29 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
         except EOFError:
             break
         if msg == "quit":
-            # Do NOT synchronize / destroy_process_group here: with peers exiting at
-            # different times the NCCL teardown blocks indefinitely (the shutdown
-            # freeze that left VRAM-holding processes behind). Process exit releases
-            # the CUDA context and VRAM; the parent escalates to SIGTERM/SIGKILL if
-            # exit stalls, and the watchdog below bounds it no matter what.
+            # Coordinated NCCL teardown: barrier + destroy_process_group TOGETHER
+            # with the master (which does the same right after sending quit), so no
+            # rank destroys its comms while peers are mid-exit. That race fired the
+            # ProcessGroupNCCL watchdog ("timeout watchdog detected operation error")
+            # -> std::abort / EXIT 134 at harness teardown AFTER results printed.
+            # Destroying while all ranks are still alive completes cleanly; os._exit
+            # then skips the interpreter-shutdown NCCL destructors that also abort
+            # ("terminate called without an active exception"). A short watchdog
+            # bounds any hang (e.g. a crashed peer never reaches the barrier); the
+            # parent's join_and_escalate reaps a stuck worker regardless.
             def _quit_watchdog():
                 import time
-                time.sleep(5)
+                time.sleep(3)
                 os._exit(0)
             threading.Thread(target = _quit_watchdog, daemon = True).start()
-            break
+            try:
+                import torch.distributed as _dist
+                if _dist.is_initialized():
+                    _dist.barrier()
+                    _dist.destroy_process_group()
+            except Exception:
+                pass
+            os._exit(0)
 
         cmd, args = msg
         try:
@@ -719,6 +731,36 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     conn.send(("ok", True))
                 except Exception:
                     conn.send(("ok", None))
+            elif cmd == "dflash-tp-load":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_load(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-draft":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_draft(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-feed":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_feed(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-clone":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_clone(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-export":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    out = _worker_dflash_tp_export(ctx, *args)
+                conn.send(("ok", out))
+            elif cmd == "dflash-tp-import":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_import(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-reset":
+                _worker_dflash_tp_reset(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-trim":
+                _worker_dflash_tp_trim(ctx, *args)
+                conn.send(("ok", None))
             elif cmd == "sync":
                 torch.cuda.synchronize()
                 conn.send(("ok", None))
@@ -1424,6 +1466,101 @@ def _worker_eagle_tp_kv(ctx, row, slot0, T, layers):
             else:
                 kv["k"][l][row, slot0:e].copy_(k.to(dev))
                 kv["v"][l][row, slot0:e].copy_(v.to(dev))
+    return None
+
+
+# ---------------------------------------------------- TP-sharded DFlash2 drafter
+def _worker_dflash_tp_load(ctx, shards, repl, cfg):
+    """Store this rank's DFlash weight shard + replicated tensors, alloc the head-local
+    KV ring + per-rank FlashInfer wrapper, wire the target-head shard/gather closures."""
+    from exllamav2.dflash_drafter import dflash_tp_make_state, _dflash_head_shard_logits
+    from exllamav2.eagle_drafter import _eagle_tp_head_gather
+    dev = ctx["device"]
+    model = ctx["model"]
+    weights = {k: (v[0].to(dev), v[1].to(dev), v[2], v[3]) for k, v in shards.items()}
+    repl_dev = {k: (v.to(dev) if torch.is_tensor(v) else [t.to(dev) for t in v])
+                for k, v in repl.items()}
+    head = model.modules[model.head_layer_idx]
+    group = ctx["draft_group"]
+    split = cfg["split"]
+    vocab = cfg["vocab"]
+    head_fn = lambda out2: _dflash_head_shard_logits(head, out2)
+    head_gather = lambda hl: _eagle_tp_head_gather(hl, group, split, vocab, hl.device)
+    st = dflash_tp_make_state(weights, repl_dev, cfg, dev, ctx["rank"], group,
+                              head_fn, head_gather)
+    ctx["dflash_tp"] = st
+    return None
+
+
+def _worker_dflash_tp_draft(ctx, row, anchor, pos, window):
+    """Run this rank's share of the TP draft block in NCCL lockstep with the master:
+    plan, recv the broadcast block embed, sharded layers (2 allreduce/layer), head
+    shard logits + allgather. The master alone runs the selector walk."""
+    import torch.distributed as dist
+    from exllamav2.dflash_drafter import (_dtp_plan_ring, _dtp_layers, _dtp_head,
+                                          _rmsnorm)
+    st = ctx["dflash_tp"]
+    st["cur_row"] = row
+    dev = ctx["device"]
+    q_len = window + 1
+    with torch.inference_mode(False):
+        _dtp_plan_ring(st, pos, q_len)
+        x = torch.empty(1, q_len, st["C"]["H"], dtype=torch.half, device=dev)
+        dist.broadcast(x, src=0, group=st["group"])
+        x = _dtp_layers(st, x, pos, q_len)
+        x = _rmsnorm(x, st["final_norm"], st["C"]["eps"])
+        _dtp_head(st, x)
+    return None
+
+
+def _worker_dflash_tp_feed(ctx, row, p0, rows):
+    """Recv the broadcast aux chunks and feed this rank's head-local KV shard
+    (replicated fc + head-aligned fused_kv shard)."""
+    import torch.distributed as dist
+    from exllamav2.dflash_drafter import _dtp_feed_chunk, _CTX_CHUNK
+    st = ctx["dflash_tp"]
+    st["cur_row"] = row
+    dev = ctx["device"]
+    feat = st["C"]["aux_feat"]
+    with torch.inference_mode(False):
+        for s in range(0, rows, _CTX_CHUNK):
+            e = min(s + _CTX_CHUNK, rows)
+            chunk = torch.empty(e - s, feat, dtype=torch.half, device=dev)
+            dist.broadcast(chunk, src=0, group=st["group"])
+            _dtp_feed_chunk(st, chunk, p0 + s, e - s)
+    st["ctx_len"][row] = p0 + rows
+    return None
+
+
+def _worker_dflash_tp_clone(ctx, src, dst, n):
+    from exllamav2.dflash_drafter import _dtp_clone
+    st = ctx["dflash_tp"]
+    _dtp_clone(st, src, dst, n)
+    st["ctx_len"][dst] = min(n, st["ctx_len"][src])
+    return None
+
+
+def _worker_dflash_tp_export(ctx, row, n):
+    from exllamav2.dflash_drafter import _dtp_export
+    return _dtp_export(ctx["dflash_tp"], row, n)
+
+
+def _worker_dflash_tp_import(ctx, row, p, bundle):
+    from exllamav2.dflash_drafter import _dtp_import
+    st = ctx["dflash_tp"]
+    _dtp_import(st, row, bundle, p)
+    st["ctx_len"][row] = min(int(p), int(bundle["ctx_len"])) if bundle is not None else 0
+    return None
+
+
+def _worker_dflash_tp_reset(ctx, row):
+    ctx["dflash_tp"]["ctx_len"][row] = 0
+    return None
+
+
+def _worker_dflash_tp_trim(ctx, row, n):
+    st = ctx["dflash_tp"]
+    st["ctx_len"][row] = min(st["ctx_len"][row], n)
     return None
 
 
@@ -2803,6 +2940,10 @@ class TPProcessGroup:
         _draft_depth = min(self.max_seq_len, self.cache_tokens // self.max_batch)
         drafter.alloc_kv(_draft_depth, max_batch=self.max_batch)
         self._mtp_kv = None   # DFlash keeps no MTP gather shadow
+        # TP-sharded drafter (EXL2_DFLASH_TP=1, opt-in): shard weights + KV across the
+        # ranks, drop the borrowed head (reuse target vocab shards). No-op when disabled
+        # or requirements unmet (master-only path byte-unchanged).
+        drafter.setup_tp(self)
         if os.environ.get("EXL2_VRAM_TRACE", "1") != "0":
             self._vram_breakdown()
 
@@ -3007,6 +3148,40 @@ class TPProcessGroup:
         args = (tc, hc, list(slots), W)
         for device, w in sorted(self.workers.items()):
             w.send("eagle-tp-draft", args)
+
+    # ---------------------------------------------- TP-sharded DFlash2 drafter fanout
+    # Fire-and-forget sends; the caller (DFlashDrafter.*_tp) runs the master's share
+    # in the same NCCL lockstep then recv()s each worker's ack. Mirrors
+    # fanout_eagle_tp_draft.
+    @_fanout_drain
+    def fanout_dflash_tp_draft(self, row, anchor, pos, window):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-draft", (row, anchor, pos, window))
+
+    @_fanout_drain
+    def fanout_dflash_tp_feed(self, row, p0, rows):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-feed", (row, p0, rows))
+
+    @_fanout_drain
+    def fanout_dflash_tp_clone(self, src, dst, n):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-clone", (src, dst, n))
+
+    @_fanout_drain
+    def fanout_dflash_tp_export(self, row, n):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-export", (row, n))
+
+    @_fanout_drain
+    def fanout_dflash_tp_reset(self, row):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-reset", (row,))
+
+    @_fanout_drain
+    def fanout_dflash_tp_trim(self, row, n):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-trim", (row, n))
 
     def draft_head_logits_from_shard(self, hl):
         """Master side of the TP drafter's vocab-head allgather: combine this
@@ -5314,23 +5489,26 @@ class TPProcessGroup:
                 w.conn.send("quit")
             except Exception:
                 pass
-        for w in self.workers.values():
-            w.join_and_escalate()
-        self.workers = {}
-        # BUG 92: the master's NCCL teardown hangs indefinitely once the worker
-        # ranks have already destroyed their comms and exited -- the main thread
-        # was observed parked in destroy_process_group() after the test printed
-        # its result, holding ~12 GiB on GPU 0 forever. Run it on a daemon
-        # thread with a bounded join so a hung teardown can never block process
-        # exit; CUDA context teardown at interpreter shutdown releases the VRAM.
+        # Coordinated NCCL teardown WITH the workers (each barriers + destroys on
+        # quit, then os._exits). Destroying while every rank is still alive avoids
+        # the ProcessGroupNCCL watchdog SIGABRT (EXIT 134) that destroying AFTER
+        # the workers exited used to trigger at harness teardown. BUG 92: run on a
+        # daemon thread with a bounded join so a crashed peer that never reaches
+        # the barrier can't hang close(); join_and_escalate below reaps any stuck
+        # worker, and CUDA context teardown at process exit releases the VRAM.
         def _destroy():
             try:
-                dist.destroy_process_group()
+                if dist.is_initialized():
+                    dist.barrier()
+                    dist.destroy_process_group()
             except Exception:
                 pass
         t = threading.Thread(target = _destroy, daemon = True)
         t.start()
-        t.join(timeout = 10)
+        t.join(timeout = 8)
+        for w in self.workers.values():
+            w.join_and_escalate()
+        self.workers = {}
 
     def __enter__(self):
         self.start()

@@ -99,6 +99,10 @@ def main():
     print("[batch-repro] TEXT:", tok.decode(torch.tensor([out]))[0], flush=True)
     pg.close()
     print("[batch-repro] CLOSED", flush=True)
+    # Hard exit after results: skips interpreter-shutdown NCCL/CUDA static
+    # destructors that std::terminate once peers have exited (the benign EXIT 134
+    # teardown abort). Results are already printed; the server keeps its pg alive.
+    os._exit(0)
 
 
 if __name__ == "__main__":
