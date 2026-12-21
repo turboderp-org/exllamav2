@@ -360,6 +360,53 @@ def quant_gdn(job, module, hidden_states, target_states, quantizers, attn_params
     torch.cuda.empty_cache()
 
 
+def quant_nemo_block(job, module, hidden_states, target_states, quantizers, attn_params, strat,
+                     devices = None, stager = None):
+    """Quantize a NemoChonk block's projections (nemochonk-plan.md P2). Mixer
+    q/k/v(/gate) share the post-norm H; o has its own. MoE w1 experts share one H,
+    each w2 has its own; down/up/shared have their own. Norms/logits/conv/indexer/
+    router stay fp16 (compile copies them)."""
+    from exllamav2.nemochonk import ExLlamaV2GDPAttention
+
+    devices = devices or [0]
+    mx = module.mixer
+    groups, tasks = [], []
+    key = 0
+
+    if isinstance(mx, ExLlamaV2GDPAttention):
+        groups += [("wq", ["wk", "wv", "wo_gate"]), ("wo", [])]
+        for nm in ("wq", "wk", "wv", "wo_gate", "wo"):
+            tasks.append((getattr(mx, nm), quantizers[nm], strat[nm], key)); key += 1
+    else:
+        groups += [("wq", ["wk", "wv"]), ("wo", [])]
+        for nm in ("wq", "wk", "wv", "wo"):
+            tasks.append((getattr(mx, nm), quantizers[nm], strat[nm], key)); key += 1
+
+    if module.ffn_type == "moe":
+        moe = module.moe
+        ne = moe.num_experts
+        groups.append(("w1.0", [f"w1.{e}" for e in range(1, ne)]))
+        groups += [(f"w2.{e}", []) for e in range(ne)]
+        groups += [("down_proj", []), ("up_proj", []), ("shared_w1", []), ("shared_w2", [])]
+        for e in range(ne):
+            tasks.append((moe.w1[e], quantizers[f"w1.{e}"], strat[f"w1.{e}"], key)); key += 1
+            tasks.append((moe.w2[e], quantizers[f"w2.{e}"], strat[f"w2.{e}"], key)); key += 1
+        for nm in ("down_proj", "up_proj", "shared_w1", "shared_w2"):
+            tasks.append((getattr(moe, nm), quantizers[nm], strat[nm], key)); key += 1
+    elif module.ffn_type == "dense":
+        groups += [("dense_w1", []), ("dense_w2", [])]
+        tasks.append((module.dense_w1, quantizers["dense_w1"], strat["dense_w1"], key)); key += 1
+        tasks.append((module.dense_w2, quantizers["dense_w2"], strat["dense_w2"], key)); key += 1
+
+    _prepare_hessian_groups(quantizers, groups, devices)
+    _quant_group(job, tasks, devices, "nemo", stager)
+
+    for k in list(quantizers.keys()):
+        del quantizers[k]
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 def quant_mlp(job, module, hidden_states, target_states, quantizers, attn_params, strat, reuse_h_up_proj = None,
               devices = None, stager = None):
 
@@ -644,6 +691,31 @@ def quant(job, save_fn, model):
         elif isinstance(module, ExLlamaV2PLELayer):
             mode = "ple"
 
+        elif type(module).__name__ == "ExLlamaV2NemoBlock":
+            mode = "nemo_block"
+            from exllamav2.nemochonk import ExLlamaV2GDPAttention
+            mx = module.mixer
+            for nm in ("wq", "wk", "wv", "wo"):
+                quantizers[nm] = mk_q(getattr(mx, nm).linear, getattr(mx, nm).key)
+            if isinstance(mx, ExLlamaV2GDPAttention):
+                quantizers["wo_gate"] = mk_q(mx.wo_gate.linear, mx.wo_gate.key)
+            if module.ffn_type == "moe":
+                moe = module.moe
+                for e in range(moe.num_experts):
+                    quantizers[f"w1.{e}"] = mk_q(moe.w1[e].linear, moe.w1[e].key)
+                    quantizers[f"w2.{e}"] = mk_q(moe.w2[e].linear, moe.w2[e].key)
+                    # Spread w2 Hessians across non-primary devices (see measure.py).
+                    _hdevs = devices[1:] if len(devices) > 1 else devices
+                    quantizers[f"w2.{e}"].hessian_device = _hdevs[e % len(_hdevs)]
+                for nm in ("down_proj", "up_proj", "shared_w1", "shared_w2"):
+                    quantizers[nm] = mk_q(getattr(moe, nm).linear, getattr(moe, nm).key)
+            elif module.ffn_type == "dense":
+                quantizers["dense_w1"] = mk_q(module.dense_w1.linear, module.dense_w1.key)
+                quantizers["dense_w2"] = mk_q(module.dense_w2.linear, module.dense_w2.key)
+
+        elif type(module).__name__ in ("ExLlamaV2NemoReadout", "ExLlamaV2NemoExpand"):
+            mode = "hc"
+
         elif isinstance(module, ExLlamaV2ParallelDecoder):
             mode = "parallel_decoder"
             quantizers["q_proj"] = mk_q(module.attn.q_proj.linear, module.attn.q_proj.key)
@@ -705,6 +777,25 @@ def quant(job, save_fn, model):
                     else:
                         uncalibrated_experts[j] += 1
 
+            if mode == "nemo_block":
+                quantizers["wq"].add_batch(outputs["post_norm"])
+                if "pre_out" in outputs:
+                    quantizers["wo"].add_batch(outputs["pre_out"])
+                else:
+                    quantizers["wo"].add_batch(outputs["attn_output"])
+                if module.ffn_type == "moe":
+                    quantizers["w1.0"].add_batch(outputs["expert_in"])
+                    for j in range(module.moe.num_experts):
+                        if f"pre_down.{j}" in outputs:
+                            quantizers[f"w2.{j}"].add_batch(outputs[f"pre_down.{j}"])
+                    quantizers["down_proj"].add_batch(outputs["latent_in"])
+                    quantizers["up_proj"].add_batch(outputs["routed_normed"])
+                    quantizers["shared_w1"].add_batch(outputs["post_norm_ffn"])
+                    quantizers["shared_w2"].add_batch(outputs["pre_down_shared"])
+                elif module.ffn_type == "dense":
+                    quantizers["dense_w1"].add_batch(outputs["post_norm_ffn"])
+                    quantizers["dense_w2"].add_batch(outputs["pre_down_dense"])
+
             if mode == "parallel_decoder":
                 quantizers["q_proj"].add_batch(outputs["post_norm"])  # Reuse H for K, V, up_proj and gate_proj
                 quantizers["o_proj"].add_batch(outputs["attn_output"])
@@ -756,6 +847,11 @@ def quant(job, save_fn, model):
             strat = strategy[module.key + "." + mode]
             quant_moe_mlp(job, module, hidden_states, target_states, quantizers, attn_params, strat,
                           devices = devices, stager = stager)
+
+        if mode == "nemo_block":
+            strat = strategy[module.key + "." + mode]
+            quant_nemo_block(job, module, hidden_states, target_states, quantizers, attn_params, strat,
+                             devices = devices, stager = stager)
 
         if mode == "linear":
             model.drop_device_context()

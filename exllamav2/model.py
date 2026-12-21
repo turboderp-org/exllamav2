@@ -175,6 +175,11 @@ class ExLlamaV2:
             from exllamav2.qwen4_exp import ExLlamaV2HyperConnection
             self.modules += [ExLlamaV2HyperConnection(self, "hc_expand", "expand")]
 
+        # NemoChonk: replicate the embedding into num_residuals wide-residual streams.
+        if getattr(cfg.arch.lm, "nemochonk", False):
+            from exllamav2.nemochonk import ExLlamaV2NemoExpand
+            self.modules += [ExLlamaV2NemoExpand(self, "nemo_expand")]
+
         if archparams.keys["learned_pos_emb"]:
             pos_emb = ExLlamaV2PosEmbedding(self, archparams.keys["learned_pos_emb"])
             self.modules += [pos_emb]
@@ -202,6 +207,20 @@ class ExLlamaV2:
             if cfg.arch.lm.parallel_decoder_blocks:
                 pd = ExLlamaV2ParallelDecoder(self, layer_key, layer_idx, sliding_window = swa, rope_index = rope_index)
                 self.modules += [pd]
+            elif getattr(cfg.arch.lm, "nemochonk", False):
+                # NemoChonk: one self-contained wide-residual block per layer index
+                # (mixer GDP/DSA + optional MoE/dense FFN). The block key is the MIXER
+                # raw sublayer index; MoE tensors live there too, dense FFN tensors at
+                # the following sublayer index (nemo_ffn_raw). nemochonk-plan.md.
+                from exllamav2.nemochonk import ExLlamaV2NemoBlock
+                mixer_raw = cfg.nemo_mixer_raw[layer_idx]
+                ffn_raw = cfg.nemo_ffn_raw[layer_idx]
+                ffn_type = cfg.nemo_ffn_types[layer_idx]
+                block_key = cfg.arch.lm_prefix + f"{layers_root}.{mixer_raw}"
+                ffn_key = cfg.arch.lm_prefix + f"{layers_root}.{ffn_raw}" if ffn_raw >= 0 else block_key
+                mixer_type = "gdp" if cfg.layer_types[layer_idx] == "linear_attention" else "dsa"
+                self.modules += [ExLlamaV2NemoBlock(self, block_key, layer_idx,
+                                                    mixer_type, ffn_type, ffn_key)]
             elif getattr(cfg.arch.lm, "hc_residual", False):
                 # Qwen3.8-Flash-Next (P7): hyper-connection wrapped blocks. The
                 # residual stream is hc_count x hidden; mix collapses it for the
@@ -252,7 +271,12 @@ class ExLlamaV2:
                     self.modules += [ls]
 
         _norm_key_rel = getattr(archparams, "norm_key", "model.norm")
-        if _norm_key_rel is None:
+        if getattr(cfg.arch.lm, "nemochonk", False):
+            # NemoChonk: final wide-residual readout (sigmoid stream mix + final norm).
+            # Its INPUT (the 3-stream residual) is the MTP state tap (head_layer_idx-1).
+            from exllamav2.nemochonk import ExLlamaV2NemoReadout
+            self.modules += [ExLlamaV2NemoReadout(self, "wide_residual_readout")]
+        elif _norm_key_rel is None:
             # Qwen4-Exp has no final model norm: the global hyper-connection mixer
             # (grouped RMSNorm + weighted stream sum) produces the head input.
             from exllamav2.qwen4_exp import ExLlamaV2HyperConnection
@@ -303,7 +327,8 @@ class ExLlamaV2:
         while True:
             layer_idx -= 1
             if isinstance(self.modules[layer_idx], ExLlamaV2Attention) or \
-               isinstance(self.modules[layer_idx], ExLlamaV2ParallelDecoder):
+               isinstance(self.modules[layer_idx], ExLlamaV2ParallelDecoder) or \
+               getattr(self.modules[layer_idx], "mixer_type", None) == "dsa":
                 break
 
         self.last_kv_layer_idx = layer_idx
@@ -823,9 +848,15 @@ class ExLlamaV2:
                     module.tp_load_rank(rank)
 
                 elif type(module).__name__ in ("ExLlamaV2HyperConnection", "ExLlamaV2PLELayer",
-                                               "ExLlamaV2Gemma4MoEBlock"):
-                    # Qwen4-Exp / Gemma-4 MoE block: rank-local loaders.
+                                               "ExLlamaV2Gemma4MoEBlock", "ExLlamaV2NemoBlock"):
+                    # Qwen4-Exp / Gemma-4 MoE / NemoChonk block: rank-local loaders.
                     module.tp_load_rank(rank)
+
+                elif type(module).__name__ == "ExLlamaV2NemoReadout":
+                    module.tp_load_rank(rank)
+
+                elif type(module).__name__ == "ExLlamaV2NemoExpand":
+                    module.set_device_idx(rank)
 
                 elif isinstance(module, ExLlamaV2Linear):
                     if idx == self.head_layer_idx:
@@ -1017,7 +1048,11 @@ class ExLlamaV2:
 
                     try:
                         if isinstance(module, ExLlamaV2Attention) or \
-                           isinstance(module, ExLlamaV2ParallelDecoder):
+                           isinstance(module, ExLlamaV2ParallelDecoder) or \
+                           getattr(module, "_nemo_hybrid", False):
+                            # NemoChonk blocks wrap GDP/DSA in a NemoBlock (not an
+                            # ExLlamaV2Attention), so allocate their hybrid cache state
+                            # (GDN conv/ssm + backups) before the warmup forward too.
                             self.cache_map[module.layer_idx] = module.device()
                             cache.update_cache_tensors()
 
@@ -1125,7 +1160,8 @@ class ExLlamaV2:
         for module in self.modules:
             if isinstance(module, ExLlamaV2Attention) or \
                isinstance(module, ExLlamaV2ParallelDecoder) or \
-               isinstance(module, ExLlamaV2GatedDeltaNet):
+               isinstance(module, ExLlamaV2GatedDeltaNet) or \
+               getattr(module, "_nemo_hybrid", False):
                 # GDN layers carry recurrent cache state (hybrid backbone) and
                 # need a cache_map entry just like attention layers.
                 self.cache_map[module.layer_idx] = module.device()
@@ -2724,7 +2760,7 @@ class ExLlamaV2:
                 continue
             if getattr(c, "gdn_staging", False) and getattr(c, "gdn_stage", None):
                 for m in self.modules:
-                    if isinstance(m, ExLlamaV2GatedDeltaNet):
+                    if isinstance(m, ExLlamaV2GatedDeltaNet) or getattr(m, "_nemo_hybrid", False):
                         m.rewind_state(c, pos)
             if getattr(c, "ple_stage", None):
                 for m in self.modules:
@@ -2753,7 +2789,7 @@ class ExLlamaV2:
                 ss = c.gdn_stage_start
                 for slot, pos in enumerate(pos_list):
                     for m in self.modules:
-                        if isinstance(m, ExLlamaV2GatedDeltaNet):
+                        if isinstance(m, ExLlamaV2GatedDeltaNet) or getattr(m, "_nemo_hybrid", False):
                             m.rewind_state_row(c, pos, slot, ss)
             c.gdn_staging = False
             # Window bookkeeping stays (flag-gated); see gdn_rewind_to.

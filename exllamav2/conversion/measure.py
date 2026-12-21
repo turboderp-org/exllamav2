@@ -297,6 +297,120 @@ def measure_gdn(module, hidden_states, target_states, quantizers, cache, attn_pa
     return results
 
 
+def measure_nemo_block(module, hidden_states, target_states, quantizers, cache, attn_params):
+    """
+    Measure a NemoChonk wide-residual block (nemochonk-plan.md P2). The block is
+    self-contained (mixer GDP/DSA + optional MoE/dense FFN), so test_error runs the
+    whole block per row — exact, no cross-module stash. Projections are grouped into
+    slots that share a variant choice (all 512 experts' w1 share one slot, etc.) and
+    selected by greedy coordinate descent on the block error. Under the uniform
+    -x25u lane every slot has a single variant, so this collapses to one combo.
+    """
+    from exllamav2.nemochonk import ExLlamaV2GDPAttention, ExLlamaV2DSAAttention
+
+    # Build slots: each slot = list of (quantizer_key, linear) sharing one variant.
+    slots = []          # (slot_name, [(qkey, linear), ...])
+    mixer = module.mixer
+    if isinstance(mixer, ExLlamaV2GDPAttention):
+        slots.append(("gdp_in", [("wq", mixer.wq), ("wk", mixer.wk),
+                                 ("wv", mixer.wv), ("wo_gate", mixer.wo_gate)]))
+        slots.append(("gdp_o", [("wo", mixer.wo)]))
+        quantizers["wq"].prepare()
+        for k in ("wk", "wv", "wo_gate"):
+            quantizers[k].reuse_h(quantizers["wq"])
+        quantizers["wo"].prepare()
+    else:
+        slots.append(("dsa_qkv", [("wq", mixer.wq), ("wk", mixer.wk), ("wv", mixer.wv)]))
+        slots.append(("dsa_o", [("wo", mixer.wo)]))
+        quantizers["wq"].prepare()
+        for k in ("wk", "wv"):
+            quantizers[k].reuse_h(quantizers["wq"])
+        quantizers["wo"].prepare()
+
+    if module.ffn_type == "moe":
+        moe = module.moe
+        ne = moe.num_experts
+        slots.append(("moe_w1", [(f"w1.{e}", moe.w1[e]) for e in range(ne)]))
+        slots.append(("moe_w2", [(f"w2.{e}", moe.w2[e]) for e in range(ne)]))
+        slots.append(("moe_down", [("down_proj", moe.down_proj)]))
+        slots.append(("moe_up", [("up_proj", moe.up_proj)]))
+        slots.append(("shared_w1", [("shared_w1", moe.shared_w1)]))
+        slots.append(("shared_w2", [("shared_w2", moe.shared_w2)]))
+        quantizers["w1.0"].prepare()
+        for e in range(1, ne):
+            quantizers[f"w1.{e}"].reuse_h(quantizers["w1.0"])
+        for e in range(ne):
+            quantizers[f"w2.{e}"].prepare()
+        quantizers["down_proj"].prepare()
+        quantizers["up_proj"].prepare()
+        quantizers["shared_w1"].prepare()
+        quantizers["shared_w2"].prepare()
+    elif module.ffn_type == "dense":
+        slots.append(("dense_w1", [("dense_w1", module.dense_w1)]))
+        slots.append(("dense_w2", [("dense_w2", module.dense_w2)]))
+        quantizers["dense_w1"].prepare()
+        quantizers["dense_w2"].prepare()
+
+    # test_quant per slot (use the first member's quantizer; all share the variant).
+    qjobs, _ = get_qparams_reduced(qparams_mlp)
+    # Each member is quantized SEPARATELY (own weight shape) but the slot shares one
+    # variant-config index vi across its members. slot_members[si] = [(qkey, lin, opts, bits)].
+    slot_members = []
+    n_variants = len(qjobs[0])
+    total_numel = 0
+    for name, members in slots:
+        sm = []
+        for qkey, lin in members:
+            opts, bits = test_quant(lin, quantizers[qkey], qjobs[0])
+            sm.append((qkey, lin, opts, bits))
+            total_numel += lin.numel()
+        slot_members.append(sm)
+
+    def apply_slot(si, vi):
+        for qkey, lin, opts, bits in slot_members[si]:
+            lin.linear.weight = nn.Parameter(opts[vi].weight.cuda())
+
+    chosen = [0] * len(slots)
+    for si in range(len(slots)):
+        apply_slot(si, 0)
+
+    # Greedy coordinate descent (2 passes). Under uniform n_variants == 1.
+    for _pass in range(2):
+        for si in range(len(slots)):
+            best_vi, best_acc = chosen[si], -1.0
+            for vi in range(n_variants):
+                apply_slot(si, vi)
+                acc = test_error(module, hidden_states, target_states, cache, attn_params)
+                if acc > best_acc:
+                    best_acc, best_vi = acc, vi
+            chosen[si] = best_vi
+            apply_slot(si, best_vi)
+            torch.cuda.empty_cache()
+
+    for si in range(len(slots)):
+        apply_slot(si, chosen[si])
+    accuracy = test_error(module, hidden_states, target_states, cache, attn_params)
+    total_bits = sum(bits[chosen[si]] for si in range(len(slots))
+                     for (_, _, _, bits) in slot_members[si])
+    total_bpw = total_bits / total_numel
+    print(f" -- {total_bpw:1.4f} bpw  accuracy: {accuracy:1.8f}")
+
+    if accuracy < 0.1:
+        print(" ## Measurement/inference error (1)")
+        os._exit(1)
+
+    r = {"accuracy": accuracy, "total_bits": total_bits}
+    for si, (name, members) in enumerate(slots):
+        cfg = qjobs[0][chosen[si]].get_dict()
+        for qkey, _ in members:
+            r[qkey] = cfg
+    results = [r]
+
+    for k in list(quantizers.keys()):
+        del quantizers[k]
+    return results
+
+
 def measure_mlp(module, hidden_states, target_states, quantizers, cache, attn_params, reuse_h_up_proj = None):
 
     has_gate = module.model.config.arch.lm.mlp_gate
@@ -692,6 +806,37 @@ def measure_quant(job, save_fn, model, hidden_state_offload_layers):
             # n-gram table is converted by convert_ngram.py.
             mode = "ple"
 
+        elif type(module).__name__ == "ExLlamaV2NemoBlock":
+            # NemoChonk wide-residual block (nemochonk-plan.md P2). Quantize the
+            # mixer projections + MoE experts / dense FFN; norms, connection logits,
+            # conv/A_log/dt_bias/o_norm, indexer weights, router/bias stay fp16.
+            mode = "nemo_block"
+            from exllamav2.nemochonk import ExLlamaV2GDPAttention
+            mx = module.mixer
+            for nm in ("wq", "wk", "wv", "wo"):
+                quantizers[nm] = AdaptiveGPTQ(getattr(mx, nm).linear)
+            if isinstance(mx, ExLlamaV2GDPAttention):
+                quantizers["wo_gate"] = AdaptiveGPTQ(mx.wo_gate.linear)
+            if module.ffn_type == "moe":
+                moe = module.moe
+                for e in range(moe.num_experts):
+                    quantizers[f"w1.{e}"] = AdaptiveGPTQ(moe.w1[e].linear)
+                    quantizers[f"w2.{e}"] = AdaptiveGPTQ(moe.w2[e].linear)
+                    # 512 expert w2 Hessians (inter^2 fp32 ≈ 32GB) exceed one GPU.
+                    # Device 0 holds the loaded block (~6.4GB), so spread the w2
+                    # Hessians across the OTHER devices to avoid OOM on the primary.
+                    _hdevs = devices[1:] if len(devices) > 1 else devices
+                    quantizers[f"w2.{e}"].hessian_device = _hdevs[e % len(_hdevs)]
+                for nm in ("down_proj", "up_proj", "shared_w1", "shared_w2"):
+                    quantizers[nm] = AdaptiveGPTQ(getattr(moe, nm).linear)
+            elif module.ffn_type == "dense":
+                quantizers["dense_w1"] = AdaptiveGPTQ(module.dense_w1.linear)
+                quantizers["dense_w2"] = AdaptiveGPTQ(module.dense_w2.linear)
+
+        elif type(module).__name__ in ("ExLlamaV2NemoReadout", "ExLlamaV2NemoExpand"):
+            # fp16 pass-through (readout mix+norm / embedding expand); compile copies.
+            mode = "hc"
+
         # Reference forward pass
 
         # layer_scalar has no forward pass to run: it is a 1-element multiplier that
@@ -796,6 +941,26 @@ def measure_quant(job, save_fn, model, hidden_state_offload_layers):
                                 ue_count[j] += 1
                         else:
                             ue_count[j] += 1
+                    ts.append(outputs["hidden_states"].to(target_device))
+
+                if mode == "nemo_block":
+                    qz["wq"].add_batch(outputs["post_norm"])  # reuse H for wk/wv(/wo_gate)
+                    if "pre_out" in outputs:                  # GDP mixer
+                        qz["wo"].add_batch(outputs["pre_out"])
+                    else:                                     # DSA mixer
+                        qz["wo"].add_batch(outputs["attn_output"])
+                    if module.ffn_type == "moe":
+                        qz["w1.0"].add_batch(outputs["expert_in"])  # reuse H for all w1.e
+                        for j in range(module.moe.num_experts):
+                            if f"pre_down.{j}" in outputs:
+                                qz[f"w2.{j}"].add_batch(outputs[f"pre_down.{j}"])
+                        qz["down_proj"].add_batch(outputs["latent_in"])
+                        qz["up_proj"].add_batch(outputs["routed_normed"])
+                        qz["shared_w1"].add_batch(outputs["post_norm_ffn"])
+                        qz["shared_w2"].add_batch(outputs["pre_down_shared"])
+                    elif module.ffn_type == "dense":
+                        qz["dense_w1"].add_batch(outputs["post_norm_ffn"])
+                        qz["dense_w2"].add_batch(outputs["pre_down_dense"])
                     ts.append(outputs["hidden_states"].to(target_device))
 
                 if mode == "parallel_decoder":
@@ -908,6 +1073,9 @@ def measure_quant(job, save_fn, model, hidden_state_offload_layers):
 
         if mode == "block_sparse_moe":
             m = measure_moe_mlp(module, hidden_states, target_states, quantizers, cache, attn_params)
+
+        if mode == "nemo_block":
+            m = measure_nemo_block(module, hidden_states, target_states, quantizers, cache, attn_params)
 
         if mode == "parallel_decoder":
             m = measure_parallel_decoder(module, hidden_states, target_states_attn, target_states_mlp, quantizers, cache, attn_params,

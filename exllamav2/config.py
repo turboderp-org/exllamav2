@@ -521,6 +521,31 @@ class ExLlamaV2Config:
                 "linear_num_value_heads must be divisible by linear_num_key_heads"
             assert self.layer_types is not None, "Hybrid architecture requires layer_types"
 
+        # NemoChonk-Nano (Mistral Large 5): wide residual + GDP (Householder) + DSA
+        # sparse MQA + latent MoE. nemochonk-plan.md.
+        self.nemochonk = bool(getattr(self.arch.lm, "nemochonk", False))
+        if self.nemochonk:
+            self.nemo_householder = read(read_config, int, "nemo_householder", 3)
+            self.nemo_expert_latent_dim = read(read_config, int, "nemo_expert_latent_dim", 768)
+            self.nemo_expert_hidden_dim = read(read_config, int, "nemo_expert_hidden_dim", 4096)
+            self.nemo_routed_scale = read(read_config, float, "nemo_routed_scale", 1.0)
+            self.nemo_num_shared_experts = read(read_config, int, "nemo_num_shared_experts", 1)
+            self.nemo_clamp_scale = read(read_config, float, "nemo_clamp_scale", 16.0)
+            self.nemo_num_residuals = read(read_config, int, "nemo_num_residuals", 3)
+            self.nemo_max_forget = read(read_config, float, "nemo_max_forget", 0.1)
+            self.nemo_index_topk = read(read_config, int, "nemo_index_topk", 2048)
+            self.nemo_index_heads = read(read_config, int, "nemo_index_heads", 4)
+            self.nemo_index_head_dim = read(read_config, int, "nemo_index_head_dim", 128)
+            self.nemo_index_norm_eps = read(read_config, float, "nemo_index_norm_eps", 1e-6)
+            self.nemo_fp8_kv = read(read_config, bool, "nemo_fp8_kv", True)
+            self.nemo_fp8_indexer = read(read_config, bool, "nemo_fp8_indexer", True)
+            self.nemo_ffn_types = read(read_config, list, "nemo_ffn_types", None)
+            self.nemo_mixer_raw = read(read_config, list, "nemo_mixer_raw", None)
+            self.nemo_ffn_raw = read(read_config, list, "nemo_ffn_raw", None)
+            self.nemo_mtp = read(read_config, dict, "mtp", None)
+            # The Qwen4Exp cache allocates indexer keys from indexer_head_dim.
+            self.indexer_head_dim = self.nemo_index_head_dim
+
         # Proportional RoPE parameters for the global-attention layers. PLAN.md §2.3.
         self.rope_partial_rotary_factor_global = read(
             read_config,
@@ -825,10 +850,13 @@ class ExLlamaV2Config:
                 # Gemma-4 full-attention layers are k-eq-v: they carry no v_proj at all,
                 # so requiring one here would fail on the very first full layer. PLAN.md §2.5.
                 skip_v_proj = not self.layer_has_v_proj(layer_idx)
+                # NemoChonk blocks are keyed by the MIXER raw sublayer index (not the
+                # contiguous block index): MoE tensors live at the mixer index too.
+                _key_idx = self.nemo_mixer_raw[layer_idx] if getattr(archparams, "nemochonk", False) else layer_idx
                 for ks in layer_keys:
                     if skip_v_proj and any("v_proj" in k for k in ks):
                         continue
-                    prefixes = [f"{layers_root}.{layer_idx}.{k}" for k in ks]
+                    prefixes = [f"{layers_root}.{_key_idx}.{k}" for k in ks]
                     expect_keys.append(prefixes)
 
             if self.arch.lm_prefix:

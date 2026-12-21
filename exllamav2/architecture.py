@@ -961,6 +961,49 @@ class ExLlamaV2ArchParams:
             self.lm.default_eos_token_id = 200001
             self.lm.default_pad_token_id = 200018
 
+        # NemoChonk-Nano-95B-A7B-Preview (Mistral Large 5 "Nano"). nemochonk-plan.md.
+        #
+        # 40-block wide-residual backbone (3 streams): 32 GDP (Householder-3 gated
+        # delta net) + 8 DSA sparse-MQA mixers; 28 latent-MoE + 4 dense clamped-relu²
+        # FFNs. All attention is NoPE MQA (16 q / 1 kv, hd 256). Native Megatron keys
+        # kept verbatim (identity keymap). Built-in 1-layer MoE MTP (mtp_*), depth 3.
+        # Vision tower is a separate mmproj (tabby backends/vision). MP rank-local TP:
+        # GDP shards value heads, DSA replicates KV (nkv=1) + shards q heads, MoE shards
+        # each expert's intermediate dim. Single-process TP not wired (MP is the path).
+        if arch_string == "NemoChonkForCausalLM":
+            arch_recognized = True
+            self.lm.nemochonk = True
+            self.lm.hybrid_linear_attn = True
+            self.lm.builtin_mtp = True
+            self.lm.is_moe = True
+            self.lm.mqa = True
+            self.lm.supports_tp = True
+            self.lm.tp_no_seqpar = True
+            self.lm.tp_kv_replicate = True
+            self.lm.norm = "rmsnorm"
+            self.lm.norm_constant_bias = 0
+            self.lm.default_rms_norm_eps = 1e-5
+            self.lm.default_rope_theta = 10000
+            self.lm.mlp_gate = False
+            self.lm.mlp_act_func = "clamped_relu2"
+            self.lm.rope_style = RopeStyle.NONE
+            self.lm.layers_root = "layers"
+            self.lm.embed_key = "tok_embeddings"
+            self.lm.norm_key = "norm"
+            self.lm.keys["lm_head"] = "output"
+            self.lm.keys["norm_1"] = ".attention_norm"
+            self.lm.keys["norm_2"] = ".ffn_norm"
+            self.lm.keys["attn_q"] = ".attention.wq"
+            self.lm.keys["attn_k"] = ".attention.wk"
+            self.lm.keys["attn_v"] = ".attention.wv"
+            self.lm.keys["attn_o"] = ".attention.wo"
+            self.lm.expect_keys = [["norm"], ["tok_embeddings"]]
+            self.lm.layer_keys = [["attention_norm"]]
+            self.lm.linear_layer_keys = [["attention_norm"]]
+            self.mtp_prefix = "mtp"
+            self.keymap = None
+            self.compile_fix_keymap = None
+
         # Qwen3.5 / Qwen3.8 (Qwen/Qwen3.8-27B). newplan.md P6.
         #
         # Hybrid backbone: 3 gated-delta-net (linear attention) layers then 1 output-gated

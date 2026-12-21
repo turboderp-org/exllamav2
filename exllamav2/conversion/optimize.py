@@ -11,6 +11,19 @@ def optimize(job, save_fn, model):
     cfg = model.config
     km = cfg.arch.lm.keys
 
+    # NemoChonk: one self-contained "nemo_block" measurement per block (not the
+    # separate attn/mlp modes the annealer below assumes), and the quantized
+    # projections are nested two levels deep (block -> mixer -> wq) so the flat
+    # modules_dict shape lookups do not apply. Under the uniform -x25u lane the
+    # bitrate allocation is fixed anyway (quantize overrides every tensor), so
+    # build the strategy directly from the per-block measurement and skip annealing.
+    if getattr(cfg.arch.lm, "nemochonk", False):
+        measurement = job["measurement"]
+        job["strategy"] = {k: m[0] for k, m in measurement.items() if k.endswith(".nemo_block")}
+        print(f" -- NemoChonk: uniform strategy from measurement ({len(job['strategy'])} blocks)")
+        save_fn()
+        return
+
     has_gate = cfg.arch.lm.mlp_gate
     if has_gate: mlp_key_gate = km["mlp_gate"]
     mlp_key_up = km["mlp_up"]

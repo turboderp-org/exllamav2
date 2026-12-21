@@ -2019,6 +2019,33 @@ class ExLlamaV2Cache_Qwen4Exp(ExLlamaV2Cache_Hybrid):
         return c
 
 
+class ExLlamaV2Cache_Nemo(ExLlamaV2Cache_Qwen4Exp):
+    """NemoChonk cache: hybrid GDP state (Householder-expanded conv channels) +
+    per-DSA-layer indexer keys. Reuses the Qwen4Exp indexer/PLE machinery (PLE
+    absent here). GDP conv_dim = q + k*hh + v*hh (vs GDN's 2k + v)."""
+
+    def _gdn_local_dims(self):
+        cfg = self.model.config
+        nk, nv = cfg.linear_num_key_heads, cfg.linear_num_value_heads
+        dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
+        hh = cfg.nemo_householder
+        group = nv // nk
+        if self.gdn_v_range is not None:
+            a, b = self.gdn_v_range
+            nv = b - a
+            nk = nv // group
+        conv_dim = nk * dk + nk * dk * hh + nv * dv * hh
+        return nk, nv, dk, dv, conv_dim
+
+    def clone(self):
+        c = ExLlamaV2Cache_Nemo(
+            self.model, self.batch_size, self.max_seq_len,
+            copy_from=self, lazy=False, fixed_device=self.fixed_device,
+            gdn_v_range=self.gdn_v_range)
+        c.current_seq_len = self.current_seq_len
+        return c
+
+
 class ExLlamaV2Cache_8bit(ExLlamaV2CacheBase):
     """
     8-bit cache. Keys and values are compressed to FP8 (e5m2) format by truncation.
@@ -2766,7 +2793,9 @@ def tp_rank_cache(
             fixed_device = rank, tp_context = model.tp_context, rank = rank)
 
     if base is None:
-        if getattr(cfg.arch.lm, "hc_residual", False):
+        if getattr(cfg.arch.lm, "nemochonk", False):
+            base = ExLlamaV2Cache_Nemo
+        elif getattr(cfg.arch.lm, "hc_residual", False):
             base = ExLlamaV2Cache_Qwen4Exp
         elif getattr(cfg, "hybrid_linear_attn", False):
             base = ExLlamaV2Cache_Hybrid
@@ -2843,8 +2872,12 @@ class ExLlamaV2Cache_TP(ExLlamaV2CacheBase):
 
         # Hybrid backbones need the GDN-state cache as the per-device base.
         if base is ExLlamaV2Cache and getattr(model.config, "hybrid_linear_attn", False):
-            base = ExLlamaV2Cache_Qwen4Exp if getattr(model.config.arch.lm, "hc_residual", False) \
-                else ExLlamaV2Cache_Hybrid
+            if getattr(model.config.arch.lm, "nemochonk", False):
+                base = ExLlamaV2Cache_Nemo
+            elif getattr(model.config.arch.lm, "hc_residual", False):
+                base = ExLlamaV2Cache_Qwen4Exp
+            else:
+                base = ExLlamaV2Cache_Hybrid
 
         # `num_key_value_heads` is only passed when the model has a single attention geometry.
         # For a per-layer-geometry model (Gemma-4: 16 kv heads on sliding layers, 4 on full
