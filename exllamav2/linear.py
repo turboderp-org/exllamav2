@@ -475,9 +475,16 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
             if getattr(self, "offload", False):
                 self._stage_offload()
-            output_shape = hidden_states.shape[:-1] + (self.out_features,)
+            # tp_load_rank column shards behave as single-device layers but their
+            # q_handle outputs only the local shard width (_tp_local_out_features);
+            # out_features still holds the full width. Row-parallel shards keep full
+            # output (no _tp_local_out_features), so fall back to out_features.
+            _of = getattr(self, "_tp_local_out_features", None)
+            if _of is None:
+                _of = self.out_features
+            output_shape = hidden_states.shape[:-1] + (_of,)
             hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-            output = torch.empty((hidden_states.shape[0], self.out_features), dtype = torch.half, device = self.device())
+            output = torch.empty((hidden_states.shape[0], _of), dtype = torch.half, device = self.device())
             ext_c.gemm_half_q_half(hidden_states, self.q_handle, output, force_cuda)
 
             hidden_states_out = output.view(output_shape)

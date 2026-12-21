@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import torch
 import torch.nn as nn
 from exllamav2.config import ExLlamaV2Config
@@ -118,6 +119,11 @@ class ExLlamaV2Module:
             if key + ".q_weight" in self.model.config.tensor_file_map:
                 qtensors = self.load_multi(key, ["q_weight", "q_invperm", "q_scale", "q_scale_max", "q_groups", "q_perm", "bias",
                                                  "q_uniform_bits", "q_group_size", "q_hadamard", "q_awq_scale"], cpu = cpu)
+                if os.environ.get("EXL2_LOAD_DEBUG"):
+                    _ip = qtensors["q_invperm"]
+                    print(f"[load_weight] {key} invperm shape={tuple(_ip.shape)} dtype={_ip.dtype} dev={_ip.device}", flush = True)
+                    if _ip.device.type == "cuda":
+                        torch.cuda.synchronize(_ip.device)
                 qtensors["q_perm"] = torch.argsort(qtensors["q_invperm"]).to(torch.int)
                 return qtensors
 

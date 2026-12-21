@@ -47,7 +47,7 @@ from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.gdn import (
     _recurrent_scan_raw, _chunk_scan, _l2norm, _stage_put,
 )
-from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V, BROADCAST_MOE_ID
+from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V, BROADCAST_MOE_ID, BROADCAST_DSA_Q
 from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair
 
 from typing import TYPE_CHECKING
@@ -733,14 +733,18 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         # wo row-parallel; indexer replicated full.
         self.is_tp = True
         ctx = self.model.tp_context
-        for d, a, b in ctx.get_split(BROADCAST_ID):
+        # q heads shard over BROADCAST_DSA_Q (head units over nq), NOT BROADCAST_ID
+        # (feature units over the dense intermediate) — tp_load_rank scales the split
+        # by dim, so BROADCAST_ID double-scaled and sliced wq far out of bounds,
+        # corrupting the CUDA context (surfaced as the next argsort invalid argument).
+        for d, a, b in ctx.get_split(BROADCAST_DSA_Q):
             if d == rank:
                 self.tp_q_a, self.tp_q_b = a, b
         self.tp_nq = self.tp_q_b - self.tp_q_a
-        self.wq.tp_load_rank(rank, BROADCAST_ID, dim=self.hd)
+        self.wq.tp_load_rank(rank, BROADCAST_DSA_Q, dim=self.hd)
         self.wk.load()
         self.wv.load()
-        self.wo.tp_load_rank(rank, BROADCAST_RS)
+        self.wo.tp_load_rank_row(rank, BROADCAST_DSA_Q, BROADCAST_RS, dim=self.hd)
         k = self.key + ".attention.indexer"
         t = self.load_multi(k, ["wq_b.weight", "wk.weight", "weights_proj.weight",
                                 "k_norm.weight", "k_norm.bias",

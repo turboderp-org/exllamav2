@@ -47,6 +47,7 @@ BROADCAST_Q = 4
 BROADCAST_GDN_K = 5
 BROADCAST_GDN_V = 6
 BROADCAST_MOE_ID = 7
+BROADCAST_DSA_Q = 8
 
 # Decode-time replicated-residual flow (EXL2_TP_DECODE_REPLICATED): forwards with
 # q_len <= this threshold keep the residual FULL-width on every rank instead of the
@@ -1117,6 +1118,8 @@ class TPContext:
         self.gdn_v_split_devs = None
         self.moe_id_split = None
         self.moe_id_split_devs = None
+        self.dsa_q_split = None
+        self.dsa_q_split_devs = None
         if getattr(cfg, "hybrid_linear_attn", False):
             _group = cfg.linear_num_value_heads // cfg.linear_num_key_heads
             # HAD quantization requires 128-aligned row splits. The value-head
@@ -1129,6 +1132,10 @@ class TPContext:
                 _hgran = 1
             gdn_k_split = [_hgran * s for s in integer_split(cfg.linear_num_key_heads // _hgran, gpu_split)]
             gdn_v_split = [s * _group for s in gdn_k_split]
+            # DSA sparse-attention q heads (num_attention_heads) shard independently
+            # of the KV heads (nkv=1 < world, so BROADCAST_Q would pile all q heads on
+            # rank 0). Head-unit split; the DSA wq/wo scale it by head_dim.
+            dsa_q_split = integer_split(cfg.num_attention_heads, gpu_split)
             gdn_ratio = [s / cfg.linear_num_value_heads for s in gdn_v_split]
             ExLlamaV2GatedDeltaNet_ = sys.modules["exllamav2.gdn"].ExLlamaV2GatedDeltaNet
             for module in self.model.modules:
@@ -1184,6 +1191,8 @@ class TPContext:
             self.gdn_v_split, self.gdn_v_split_devs = set_split(gdn_v_split)
         if moe_id_split is not None:
             self.moe_id_split, self.moe_id_split_devs = set_split(moe_id_split)
+        if getattr(cfg, "hybrid_linear_attn", False):
+            self.dsa_q_split, self.dsa_q_split_devs = set_split(dsa_q_split)
 
         # One split set per distinct attention geometry.
         #
@@ -1595,6 +1604,8 @@ class TPContext:
             full = self.gdn_v_split
         elif broadcast_type == BROADCAST_MOE_ID:
             full = self.moe_id_split
+        elif broadcast_type == BROADCAST_DSA_Q:
+            full = self.dsa_q_split
         elif self.geometry_key_active is not None:
             sp = self.geometry_splits[self.geometry_key_active]
             if broadcast_type == BROADCAST_KV: full = sp["kv"][0]
@@ -1635,6 +1646,7 @@ class TPContext:
         if broadcast_type == BROADCAST_GDN_K: return self.gdn_k_split
         if broadcast_type == BROADCAST_GDN_V: return self.gdn_v_split
         if broadcast_type == BROADCAST_MOE_ID: return self.moe_id_split
+        if broadcast_type == BROADCAST_DSA_Q: return self.dsa_q_split
         if self.geometry_key_active is not None:
             sp = self.geometry_splits[self.geometry_key_active]
             if broadcast_type == BROADCAST_KV: return sp["kv"][0]
@@ -1655,6 +1667,7 @@ class TPContext:
         if broadcast_type == BROADCAST_GDN_K: return self.gdn_k_split_devs
         if broadcast_type == BROADCAST_GDN_V: return self.gdn_v_split_devs
         if broadcast_type == BROADCAST_MOE_ID: return self.moe_id_split_devs
+        if broadcast_type == BROADCAST_DSA_Q: return self.dsa_q_split_devs
         return [
             self.kv_split_devs,
             self.id_split_devs,
