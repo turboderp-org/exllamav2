@@ -52,16 +52,18 @@ def get_f_module(job, module):
     if w is None:
         return None
 
+    # Compile unloads each module right after extraction, so these pass-through
+    # weights must be independent CPU copies — not views of the loaded module.
     # Layer scalars are stored under their own name, not `<key>.weight`.
     if isinstance(module, ExLlamaV2LayerScalar):
-        mod_dict[module.key] = w
+        mod_dict[module.key] = w.detach().to("cpu", copy = True)
         return mod_dict
 
     if isinstance(w, tuple):
-        mod_dict[module.key + ".weight"] = w[0]
-        mod_dict[module.key + ".bias"] = w[1]
+        mod_dict[module.key + ".weight"] = w[0].detach().to("cpu", copy = True)
+        mod_dict[module.key + ".bias"] = w[1].detach().to("cpu", copy = True)
     else:
-        mod_dict[module.key + ".weight"] = w
+        mod_dict[module.key + ".weight"] = w.detach().to("cpu", copy = True)
 
     return mod_dict
 
@@ -80,6 +82,17 @@ def get_q_module(job, module):
 def compile_model(job, save_fn, model):
 
     cfg = model.config
+
+    # Compile only reads weights (quantized tensors from disk via get_q_module,
+    # fp16 pass-through from the working checkpoint) and writes shards — no GPU
+    # compute is needed. Drop any weights the quant phase left resident, then
+    # load/unload one module at a time (below) so a large MoE model never
+    # accumulates on a single GPU. NemoChonk's 512-expert fused blocks OOMed
+    # GPU 0 here when the quant model stayed resident and blocks piled up.
+    for m in model.modules:
+        m.unload()
+    torch.cuda.empty_cache()
+
     out_dict = {}
     current_size = 0
     file_index = 1
@@ -217,6 +230,77 @@ def compile_model(job, save_fn, model):
                     d = get_q_module(job, module.w3[i]); out_dict.update(d); current_size += _dsize(d)
                     d = get_q_module(job, module.w2[i]); out_dict.update(d); current_size += _dsize(d)
 
+            if type(module).__name__ == "ExLlamaV2NemoBlock":
+
+                # NemoChonk block (nemochonk-plan.md P2): quantized mixer + MoE/dense
+                # projections; norms, connection logits, conv/A_log/dt_bias/o_norm,
+                # indexer, router/bias copied through in native checkpoint layout.
+                from exllamav2.nemochonk import ExLlamaV2GDPAttention
+                module.load()
+                mx = module.mixer
+                is_gdp = isinstance(mx, ExLlamaV2GDPAttention)
+                for nm in ("wq", "wk", "wv", "wo"):
+                    d = get_q_module(job, getattr(mx, nm)); out_dict.update(d); current_size += _dsize(d)
+                if is_gdp:
+                    d = get_q_module(job, mx.wo_gate); out_dict.update(d); current_size += _dsize(d)
+                    for proj in (mx.w_decay, mx.w_beta):
+                        d = get_f_module(job, proj); out_dict.update(d); current_size += _dsize(d)
+                d = get_f_module(job, module.attn_norm); out_dict.update(d); current_size += _dsize(d)
+                if module.ffn_norm is not None:
+                    d = get_f_module(job, module.ffn_norm); out_dict.update(d); current_size += _dsize(d)
+                if module.ffn_type == "moe":
+                    moe = module.moe
+                    d = get_f_module(job, moe.gate); out_dict.update(d); current_size += _dsize(d)
+                    for e in range(moe.num_experts):
+                        d = get_q_module(job, moe.w1[e]); out_dict.update(d); current_size += _dsize(d)
+                        d = get_q_module(job, moe.w2[e]); out_dict.update(d); current_size += _dsize(d)
+                    for nm in ("down_proj", "up_proj", "shared_w1", "shared_w2"):
+                        d = get_q_module(job, getattr(moe, nm)); out_dict.update(d); current_size += _dsize(d)
+                elif module.ffn_type == "dense":
+                    d = get_q_module(job, module.dense_w1); out_dict.update(d); current_size += _dsize(d)
+                    d = get_q_module(job, module.dense_w2); out_dict.update(d); current_size += _dsize(d)
+
+                raw = {}
+                ak = module.key + ".attention_connection"
+                raw[ak + ".reader.read_logit"] = module.attn_read.half()
+                raw[ak + ".writer.write_logit"] = module.attn_write.half()
+                raw[ak + ".writer.discount.retention_logit"] = module.attn_retention.half()
+                if module.ffn_type != "none":
+                    fk = module.ffn_key + ".ffn_connection"
+                    raw[fk + ".reader.read_logit"] = module.ffn_read.half()
+                    raw[fk + ".writer.write_logit"] = module.ffn_write.half()
+                    raw[fk + ".writer.discount.retention_logit"] = module.ffn_retention.half()
+                if is_gdp:
+                    ck = module.key + ".attention"
+                    cw = mx.conv1d_weight.view(mx.conv_dim, mx.conv_kernel)
+                    kd = mx.kd
+                    raw[ck + ".q_conv1d.weight"] = cw[:kd].half()
+                    raw[ck + ".k_conv1d.weight"] = cw[kd:kd + kd * mx.hh].half()
+                    raw[ck + ".v_conv1d.weight"] = cw[kd + kd * mx.hh:].half()
+                    raw[ck + ".decay.A_log"] = mx.A_log.half()
+                    raw[ck + ".decay.dt_bias"] = mx.dt_bias.half()
+                    raw[ck + ".o_norm.weight"] = mx.o_norm_w.half()
+                else:
+                    ik = module.key + ".attention.indexer"
+                    for short in ("wq_b.weight", "wk.weight", "weights_proj.weight",
+                                  "k_norm.weight", "k_norm.bias",
+                                  "q_input_norm.weight", "q_input_norm.bias"):
+                        raw[ik + "." + short] = mx.index_w[short].half()
+                if module.ffn_type == "moe":
+                    fk = module.ffn_key
+                    raw[fk + ".router_biases"] = moe.router_biases.float()
+                    raw[fk + ".routed_expert_norm.weight"] = moe.routed_norm_w.half()
+                    raw[fk + ".shortcut_moe_pre_norm.weight"] = moe.shortcut_norm_w.half()
+                    raw[fk + ".shortcut_moe_reader.read_logit"] = module.shortcut_read.half()
+                out_dict.update(raw); current_size += _dsize(raw)
+
+            if type(module).__name__ == "ExLlamaV2NemoReadout":
+
+                module.load()
+                d = get_f_module(job, module.norm); out_dict.update(d); current_size += _dsize(d)
+                raw = {"wide_residual_readout.read_logit": module.read_logit.half()}
+                out_dict.update(raw); current_size += _dsize(raw)
+
             if isinstance(module, ExLlamaV2HyperConnection):
 
                 # Hyper-connection weights: fp16 pass-through in checkpoint layout.
@@ -285,6 +369,10 @@ def compile_model(job, save_fn, model):
                     d = get_q_module(job, module)
                 out_dict.update(d); current_size += _dsize(d)
 
+            # Free this module before loading the next: out_dict holds only
+            # independent CPU copies, so the GPU/RAM footprint stays at a single
+            # module instead of accumulating across the whole model.
+            module.unload()
             index += 1
 
         else:
