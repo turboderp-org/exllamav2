@@ -1391,7 +1391,9 @@ class ExLlamaV2:
         row_states = None
         row_aux = None
         _state_stag = None     # pinned-host staging for multi-chunk state export
-        _prefill_trace = os.environ.get("EXL2_PREFILL_TRACE", "1") != "0"
+        # Opt-in (2026-12-21: was ON by default and dominated the server log
+        # with per-chunk [prefill]/[prefill-coll] lines on every request).
+        _prefill_trace = os.environ.get("EXL2_PREFILL_TRACE", "0") == "1"
 
         chunk_begin = 0
         while chunk_begin < q_len:
@@ -1523,7 +1525,7 @@ class ExLlamaV2:
                 chunk_end < q_len and last_id_only
                 and not (return_last_state or return_row_states))
 
-            # Long-prefill progress visibility (EXL2_PREFILL_TRACE=0 disables): an 80k
+            # Long-prefill progress visibility (opt-in EXL2_PREFILL_TRACE=1): an 80k
             # prompt is dozens of chunks over PCIe TP -- without this it looks hung.
             _trace = _prefill_trace and q_len > 64
             if _trace:
