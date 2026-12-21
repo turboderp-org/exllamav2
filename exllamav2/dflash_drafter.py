@@ -499,7 +499,13 @@ class DFlashDrafter:
         from exllamav2.weight_quant import (resolve_weight_mode, quantize_int8,
             quantize_q6, quantize_int4, int8_group_for, q6_group_for, int4_group_for)
         self.head_padding = int(padding)
-        w = weight.to(self.dev, dtype = torch.half).contiguous()
+        # Quantize BEFORE crossing to the GPU. The quantize helpers are pure
+        # torch (CPU-legal); the TP assembly hands us a CPU tensor. Moving the
+        # full fp16 head to the drafter device first (~2 GB at Muse vocab) just
+        # to quantize it was the load-time OOM even at gpu_split 16 — only the
+        # packed codes + scales (~4x smaller) need device memory. fp16 mode
+        # still moves the full copy (it IS the serving weight).
+        w = weight.to(dtype = torch.half).contiguous()
         _hmode = resolve_weight_mode("EXL2_HEAD_WEIGHTS", "EXL2_HEAD_INT8")
         K = w.shape[1]
         self._head_mode = "fp16"
@@ -508,18 +514,21 @@ class DFlashDrafter:
         self._head_group = 0
         if _hmode == "int8" and int8_group_for(K):
             self._head_group = int8_group_for(K)
-            self._head_q, self._head_s = quantize_int8(w, self._head_group)
+            _q, _s = quantize_int8(w, self._head_group)
+            self._head_q, self._head_s = _q.to(self.dev), _s.to(self.dev)
             self._head_mode = "int8"
         elif _hmode == "q6" and q6_group_for(K):
             self._head_group = q6_group_for(K)
-            self._head_q, self._head_s = quantize_q6(w, self._head_group)
+            _q, _s = quantize_q6(w, self._head_group)
+            self._head_q, self._head_s = _q.to(self.dev), _s.to(self.dev)
             self._head_mode = "q6"
         elif _hmode == "int4" and int4_group_for(K):
             self._head_group = int4_group_for(K)
-            self._head_q, self._head_s = quantize_int4(w, self._head_group)
+            _q, _s = quantize_int4(w, self._head_group)
+            self._head_q, self._head_s = _q.to(self.dev), _s.to(self.dev)
             self._head_mode = "int4"
         if self._head_mode == "fp16":
-            self.head = w
+            self.head = w.to(self.dev)
         else:
             self.head = None
             _mb = (self._head_q.numel() + self._head_s.numel() * 2) / 2**20
