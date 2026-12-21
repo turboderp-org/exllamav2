@@ -2243,10 +2243,11 @@ def _worker_forward(ctx, input_ids, past_len, seq_len, batch_size, last_id_only,
 
 
 def _worker_forward_batch(ctx, input_ids, seq_lens, window_begs, row_map,
-                          last_id_only, graph_verify, return_row_states):
+                          last_id_only, graph_verify, return_row_states,
+                          return_row_aux=False):
     """Multi-batch graphed step on this rank. The master's per-row bookkeeping is
     authoritative: adopt it, then run the same deterministic ring prep + graphed step
-    every rank runs. Only rank 0 returns (logits[, row_states])."""
+    every rank runs. Only rank 0 returns (logits[, row_states | row_aux])."""
     model = ctx["model"]
     cache = ctx["cache"]
     dev = ctx["device"]
@@ -2265,6 +2266,7 @@ def _worker_forward_batch(ctx, input_ids, seq_lens, window_begs, row_map,
         input_ids, cache, seq_lens, wb, row_map,
         last_id_only = last_id_only, graph_verify = graph_verify,
         return_row_states = return_row_states,
+        return_row_aux = return_row_aux,
     )
     if ctx["rank"] != 0:
         return None
@@ -4509,7 +4511,8 @@ class TPProcessGroup:
 
     @_fanout_drain
     def forward_batch(self, input_ids, seq_lens, row_map, last_id_only = True,
-                      graph_verify = False, return_row_states = False):
+                      graph_verify = False, return_row_states = False,
+                      return_row_aux = False):
         """One graphed multi-batch step. ``seq_lens``/``row_map`` are per-BATCH-ROW
         (length B = the round's active subset, which may be smaller than max_batch);
         ``row_map[b]`` names batch row b's cache row. Every rank adopts the values into
@@ -4524,13 +4527,18 @@ class TPProcessGroup:
             self.cache.seq_lens[r] = seq_lens[b]
         for device, w in sorted(self.workers.items()):
             w.send("forward-batch", (input_ids, seq_lens, list(wb_rows), row_map,
-                                     last_id_only, graph_verify, return_row_states))
+                                     last_id_only, graph_verify, return_row_states,
+                                     return_row_aux))
         with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
             out = _worker_forward_batch(self.master_ctx, input_ids, seq_lens,
                                         wb_rows, row_map,
-                                        last_id_only, graph_verify, return_row_states)
+                                        last_id_only, graph_verify, return_row_states,
+                                        return_row_aux)
         for device, w in sorted(self.workers.items()):
             w.recv()
+        # return_row_aux (DFlash batched verify): the verify window runs decode_repl
+        # full-width, so the aux (B, q_len, taps*H) is master-only -- workers return
+        # None and out is already (logits, aux). No seqpar join needed.
         return out
 
     @_fanout_drain

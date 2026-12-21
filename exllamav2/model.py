@@ -2450,6 +2450,7 @@ class ExLlamaV2:
         graph_verify: bool = False,
         return_last_state: bool = False,
         return_row_states: bool = False,
+        return_row_aux: bool = False,
     ):
         """
         One multi-batch TP step over independent cache rows (the MP slot scheduler).
@@ -2533,9 +2534,12 @@ class ExLlamaV2:
             input_ids, cache, attn_params, list(seq_lens), B, q_len, last_id_only,
             return_last_state = return_last_state,
             return_row_states = return_row_states,
+            return_row_aux = return_row_aux,
             row_map = row_map, window_begs = window_begs,
         )
         if runner is not None:
+            if return_row_aux:
+                return runner.logits, runner.aux_buf
             if return_row_states or return_last_state:
                 return runner.logits, runner.state_buf
             return runner.logits
@@ -2543,22 +2547,28 @@ class ExLlamaV2:
         # Eager fallback: run each row through the verified scalar path on its persistent
         # row view. use_graphs=False keeps row-view captures out of the graph manager (a
         # row view is a different cache identity than the batched graphs' full cache).
-        logits_rows, state_rows = [], []
+        logits_rows, state_rows, aux_rows = [], [], []
         for b in range(B):
             rv = cache.row_view(row_map[b])
             r = self.forward(
                 input_ids[b:b + 1], cache = rv, last_id_only = last_id_only,
                 return_last_state = return_last_state,
                 return_row_states = return_row_states,
+                return_row_aux = return_row_aux,
                 use_graphs = False,
             )
-            if return_row_states or return_last_state:
+            if return_row_aux:
+                lg, ax = r
+                aux_rows.append(ax)
+            elif return_row_states or return_last_state:
                 lg, st = r
                 state_rows.append(st)
             else:
                 lg = r
             logits_rows.append(lg)
         logits = torch.cat(logits_rows, dim = 0)
+        if return_row_aux:
+            return logits, torch.cat(aux_rows, dim = 0)
         if return_row_states or return_last_state:
             return logits, torch.cat(state_rows, dim = 0)
         return logits

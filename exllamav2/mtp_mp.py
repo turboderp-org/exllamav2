@@ -1457,20 +1457,17 @@ class MTPMPBatchDriver:
         _t = self._time.perf_counter()
         _dflash = getattr(self.drafter, "is_dflash", False)
         if _dflash:
-            # DFlash verify: per-row scalar forward returning the AUX taps (the
-            # proven scalar aux path), stacked across rows. DFlash conditions on
-            # aux, not final-norm states -- vstates is a dummy the accept walk
-            # stores but the DFlash draft window ignores.
-            _vl, _va = [], []
-            for bi, r in enumerate(rows):
-                vl_b, va_b = pg.forward(vids[bi:bi + 1].cpu(), pos[bi], W + 1, 1,
-                                        False, graph_verify=True, return_row_aux=True,
-                                        row=r)
-                _vl.append(vl_b.float().cpu())
-                _va.append(va_b)
-            vlogits = torch.cat(_vl, dim=0)                    # (B, W+1, vocab)
-            # aux is (W+1, feat) per row (no batch dim) -> stack to (B, W+1, feat).
-            vaux = torch.stack(_va, dim=0)
+            # DFlash verify: ONE batched graphed forward returning per-row AUX taps
+            # (state_mode 3). The old per-row scalar loop paid B× the verify cost and
+            # collapsed concurrent-request t/s (solo 41 -> ~6.8 at B=2); the batched
+            # graph captures aux for every row in a single replay. The verify window
+            # runs decode_repl full-width, so aux (B, W+1, feat) is master-only.
+            # vstates is a dummy the accept walk stores; the DFlash draft ignores it.
+            vlogits, vaux = pg.forward_batch(vids, pos, rows, last_id_only=False,
+                                             graph_verify=True, return_row_aux=True)
+            vlogits = vlogits.float().cpu()
+            if torch.is_tensor(vaux):
+                vaux = vaux.detach().cpu()                    # consume static buffer now
             vstates = torch.zeros(len(rows), W + 1, 1, dtype=torch.float32)
         else:
             vlogits, vstates = pg.forward_batch(
