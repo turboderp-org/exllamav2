@@ -80,6 +80,31 @@ void q_moe_mlp_forward_
 //    torch::Tensor loras_temp
 );
 
+uintptr_t make_q_nemo_moe
+(
+    const std::vector<uintptr_t>& w1,
+    const std::vector<uintptr_t>& w2,
+    torch::Tensor temp_a,
+    torch::Tensor temp_dq,
+    int num_experts,
+    int max_rows,
+    int latent,
+    float clamp_scale
+);
+
+void free_q_nemo_moe
+(
+    uintptr_t handle
+);
+
+void q_nemo_moe_forward_
+(
+    uintptr_t q_nemo_moe,
+    torch::Tensor x,
+    torch::Tensor rw,
+    torch::Tensor out
+);
+
 //int q_moe_mlp_set_loras
 //(
 //    uintptr_t q_moe_mlp,

@@ -271,6 +271,99 @@ void q_moe_mlp_forward_
     );
 }
 
+// NemoChonk latent-MoE decode (rank-local TP shards, graph-safe fixed expert loop)
+
+uintptr_t make_q_nemo_moe
+(
+    const std::vector<uintptr_t>& w1,
+    const std::vector<uintptr_t>& w2,
+    torch::Tensor temp_a,
+    torch::Tensor temp_dq,
+    int num_experts,
+    int max_rows,
+    int latent,
+    float clamp_scale
+)
+{
+    TORCH_CHECK((int) w1.size() == num_experts && (int) w2.size() == num_experts,
+                "make_q_nemo_moe: expert handle count mismatch");
+    TORCH_CHECK_DTYPE(temp_a, kHalf);
+    TORCH_CHECK_DTYPE(temp_dq, kHalf);
+    TORCH_CHECK(temp_a.size(0) >= max_rows, "make_q_nemo_moe: temp_a too few rows");
+
+    std::vector<QMatrix*> qm_w1;
+    std::vector<QMatrix*> qm_w2;
+    for (int i = 0; i < num_experts; ++i)
+    {
+        QMatrix* a = reinterpret_cast<QMatrix*> (w1[i]);
+        QMatrix* b = reinterpret_cast<QMatrix*> (w2[i]);
+        TORCH_CHECK(a && b, "make_q_nemo_moe: null expert handle");
+        TORCH_CHECK(a->height == latent, "make_q_nemo_moe: w1 input != latent");
+        TORCH_CHECK(b->width == latent, "make_q_nemo_moe: w2 output != latent");
+        TORCH_CHECK(a->width == b->height, "make_q_nemo_moe: w1/w2 intermediate mismatch");
+        qm_w1.push_back(a);
+        qm_w2.push_back(b);
+    }
+    TORCH_CHECK(temp_a.size(1) >= qm_w1[0]->width, "make_q_nemo_moe: temp_a too narrow");
+
+    QNemoMoE* moe = new QNemoMoE
+    (
+        qm_w1,
+        qm_w2,
+        (half*) temp_a.data_ptr(),
+        (half*) temp_dq.data_ptr(),
+        num_experts,
+        max_rows,
+        latent,
+        clamp_scale
+    );
+    return reinterpret_cast<uintptr_t> (moe);
+}
+
+void free_q_nemo_moe
+(
+    uintptr_t handle
+)
+{
+    QNemoMoE* moe = reinterpret_cast<QNemoMoE*> (handle);
+    delete moe;
+}
+
+void q_nemo_moe_forward_
+(
+    uintptr_t q_nemo_moe,
+    torch::Tensor x,
+    torch::Tensor rw,
+    torch::Tensor out
+)
+{
+    QNemoMoE* moe = reinterpret_cast<QNemoMoE*> (q_nemo_moe);
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(rw, kHalf);
+    TORCH_CHECK_DTYPE(out, kHalf);
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    int rows = x.size(0);
+    TORCH_CHECK(x.size(1) == moe->latent, "q_nemo_moe_forward_: x width != latent");
+    TORCH_CHECK(rows <= moe->max_rows, "q_nemo_moe_forward_: too many rows");
+    TORCH_CHECK(rw.size(0) >= rows && rw.size(1) == moe->num_experts,
+                "q_nemo_moe_forward_: rw must be (rows, num_experts)");
+    TORCH_CHECK(out.size(0) >= rows && out.size(1) == moe->latent,
+                "q_nemo_moe_forward_: out must be (rows, latent)");
+
+    moe->forward_
+    (
+        stream,
+        at::cuda::getCurrentCUDABlasHandle(),
+        (const half*) x.data_ptr(),
+        (half*) out.data_ptr(),
+        (const half*) rw.data_ptr(),
+        rows
+    );
+}
+
 //int q_moe_mlp_set_loras
 //(
 //    uintptr_t q_moe_mlp,

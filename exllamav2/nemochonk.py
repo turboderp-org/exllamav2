@@ -711,20 +711,99 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
             self._write_kv_quant(cache, k, v, past_len, B, T)
 
     def _write_kv_quant(self, cache, k, v, past_len, B, T):
-        ki = cache.kv_i8[self.layer_idx]
-        kvq_quant_new(k, v, ki["kq"], ki["vq"], ki["ks"], ki["vs"],
-                      past_len, B, T, self.nkv, self.hd)
+        kq, vq, ks, vs = cache.kv_i8[self.layer_idx]
+        pos = torch.full((B,), past_len, dtype=torch.int32, device=k.device)
+        kvq_quant_new(k, v, kq, vq, ks, vs, pos, B, T, self.nkv, self.hd)
 
     def _read_kv(self, cache, kv_len):
         ks = cache.key_states[self.layer_idx]
         vs = cache.value_states[self.layer_idx]
         if ks is not None:
             return ks, vs
-        ki = cache.kv_i8[self.layer_idx]
+        kq, vq, ksc, vsc = cache.kv_i8[self.layer_idx]
         kd = torch.empty((cache.batch_size, kv_len, self.nkv, self.hd), dtype=torch.half, device=self.device())
         vd = torch.empty_like(kd)
-        kvq_dequant(ki["kq"], ki["vq"], ki["ks"], ki["vs"], kd, vd, 0, kv_len, self.nkv, self.hd)
+        kvq_dequant(kq, vq, ksc, vsc, kd, vd, 0, kv_len, self.nkv, self.hd)
         return kd, vd
+
+    def _gather_rows(self, buf, sel, B, S):
+        """buf (B, depth, ...) -> (B, 1, S, ...) gathered at sel (B, 1, S). Fixed
+        shape, device indices -> CUDA-graph safe."""
+        flat = buf.reshape(B, buf.shape[1], -1)
+        idx = sel.view(B, S, 1).expand(B, S, flat.shape[-1])
+        g = flat.gather(1, idx)
+        return g.view(B, 1, S, *buf.shape[2:])
+
+    def _decode_fixed(self, q, k, v, x, cache, past_len, B):
+        """Fixed-shape T==1 decode (eager AND graph): device-pos KV/indexer writes,
+        full-depth indexer scores with a device causal mask, constant-S top-k gather
+        attention. No shape or branch depends on kv_len, so one captured graph replays
+        at any position. Math mirrors the eager dense/sparse paths (the dense regime
+        falls out of the same top-k: invalid positions score -inf and are masked after
+        the gather). Per-row device pos also fixes the B>1 causal mask (the eager
+        _attend mask used a single host past_len for all rows)."""
+        ctx = self.model.tp_context
+        if not ctx.graph_mode and B == 1:
+            ctx.set_pos(past_len)
+        pos = ctx.pos_tp.get(self.device_idx, ctx.pos)
+        pos64 = pos.to(torch.long)
+        li = self.layer_idx
+        S = min(self.topk, cache.idx_k_states[li].shape[1])
+
+        # KV write at device pos
+        ks = cache.key_states[li]
+        if ks is not None:
+            hd2 = self.nkv * self.hd
+            widx = pos64.view(B, 1, 1).expand(B, 1, hd2)
+            ks[:B].view(B, -1, hd2).scatter_(1, widx, k.view(B, 1, hd2))
+            cache.value_states[li][:B].view(B, -1, hd2).scatter_(1, widx, v.view(B, 1, hd2))
+        else:
+            kq, vq, ksc, vsc = cache.kv_i8[li]
+            kvq_quant_new(k, v, kq, vq, ksc, vsc, pos, B, 1, self.nkv, self.hd)
+
+        # Indexer keys write + full-depth scores with device causal mask
+        ik = self._indexer_keys(x)
+        ihd = ik.shape[-1]
+        cache.idx_k_states[li][:B].scatter_(1, pos64.view(B, 1, 1).expand(B, 1, ihd), ik)
+        w = self.index_w
+        qn = _layer_norm(x, w["q_input_norm.weight"], w["q_input_norm.bias"], self.index_eps)
+        iq = F.linear(qn, w["wq_b.weight"]).view(B, 1, self.inh, self.ihd)
+        iw = F.linear(x, w["weights_proj.weight"])
+        if self.fp8_indexer:
+            iq = _fp8_fake_quant(iq, self.ihd)
+        allk = cache.idx_k_states[li][:B]
+        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float())
+        scores = (scores * iw.float().unsqueeze(-1)).sum(dim=2) * self.weights_scale
+        kpos = torch.arange(allk.shape[1], device=x.device)
+        scores = scores.masked_fill(kpos[None, None, :] > pos64.view(B, 1, 1), float("-inf"))
+        sel = scores.topk(S, dim=-1).indices  # (B, 1, S)
+
+        # Gather KV at the selected positions (fixed S), dequant if int8 primary
+        if ks is not None:
+            kg = self._gather_rows(ks[:B], sel, B, S)
+            vg = self._gather_rows(cache.value_states[li][:B], sel, B, S)
+        else:
+            kqg = self._gather_rows(kq[:B], sel, B, S)
+            vqg = self._gather_rows(vq[:B], sel, B, S)
+            ksg = self._gather_rows(ksc[:B], sel, B, S) if ksc is not None else None
+            vsg = self._gather_rows(vsc[:B], sel, B, S) if vsc is not None else None
+            kg = torch.empty((B, 1, S, self.nkv, self.hd), dtype=torch.half, device=x.device)
+            vg = torch.empty_like(kg)
+            kvq_dequant(kqg.view(B, S, self.nkv, self.hd), vqg.view(B, S, self.nkv, self.hd),
+                        ksg.view(B, S, *ksg.shape[3:]) if ksg is not None else None,
+                        vsg.view(B, S, *vsg.shape[3:]) if vsg is not None else None,
+                        kg.view(B, S, self.nkv, self.hd), vg.view(B, S, self.nkv, self.hd),
+                        0, S, self.nkv, self.hd)
+
+        # Attention over the gathered window; per-row device-pos validity mask
+        g = self.tp_nq // self.nkv
+        kf = kg.float().repeat_interleave(g, dim=3)
+        vf = vg.float().repeat_interleave(g, dim=3)
+        aw = torch.einsum("btqh,btsqh->btqs", q.float(), kf) * self.scaling
+        valid = sel <= pos64.view(B, 1, 1)
+        aw = aw.masked_fill(~valid.unsqueeze(2), float("-inf"))
+        aw = torch.softmax(aw, dim=-1)
+        return torch.einsum("btqs,btsqh->btqh", aw, vf).to(q.dtype)
 
     # ---- MP rank-local TP: KV replicated (nkv=1), q heads sharded.
 
@@ -767,7 +846,9 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
             v = _fp8_fake_quant(v, 128)
         if past_len is None:
             past_len = 0 if cache is None else cache.current_seq_len
-        if cache is not None:
+        if cache is not None and T == 1:
+            ao = self._decode_fixed(q, k, v, x, cache, past_len, B)
+        elif cache is not None:
             self._write_kv(cache, k, v, past_len, B, T)
             kv_len = past_len + T
             kcache, vcache = self._read_kv(cache, kv_len)
@@ -863,6 +944,10 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         for m in self.submodules:
             m.unload()
         self.router_biases = self.routed_norm_w = self.shortcut_norm_w = None
+        if getattr(self, "_fused", None) is not None:
+            ext_c.free_q_nemo_moe(self._fused)
+            self._fused = None
+        self._fused_temp_a = self._fused_rw = self._fused_partial = None
 
     def scratch_space_fixed(self):
         return 0
@@ -947,6 +1032,25 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         for e in range(self.num_experts):
             self.w1[e].tp_load_rank(rank, BROADCAST_MOE_ID)
             self.w2[e].tp_load_rank_row(rank, BROADCAST_MOE_ID, BROADCAST_RS)
+        # Graph-safe fused decode handle: fixed expert loop with routing-weight
+        # early-exit (the torch.where loop below host-syncs per expert and cannot be
+        # captured). Routing stays in torch (_route) for exact eager parity; the
+        # kernel consumes the (rows, E) rw matrix. temp_dq shares the transient
+        # scratch region (offset 0) exactly like the per-expert loaders above.
+        self._fused = None
+        if self.w1[0].q_handle is not None and self.w2[0].q_handle is not None:
+            max_rows = 4
+            cfg = self.model.config
+            dev = self.model.get_device_context(rank)
+            dev.begin_scratch_alloc()
+            temp_dq = dev.get_scratch_slice(2 * min(self.latent * self.tp_inter, cfg.max_dq_size))
+            self._fused_temp_a = torch.zeros((max_rows, self.tp_inter), dtype=torch.half, device=self.device())
+            self._fused_rw = torch.zeros((max_rows, self.num_experts), dtype=torch.half, device=self.device())
+            self._fused_partial = torch.zeros((max_rows, self.latent), dtype=torch.half, device=self.device())
+            self._fused = ext_c.make_q_nemo_moe(
+                [m.q_handle for m in self.w1], [m.q_handle for m in self.w2],
+                self._fused_temp_a, temp_dq,
+                self.num_experts, max_rows, self.latent, self.clamp)
         fk = self.ffn_key
         t = self.load_multi(fk, ["router_biases", "routed_expert_norm.weight", "shortcut_moe_pre_norm.weight"])
         self.router_biases = t["router_biases"].float().to(self.device())
@@ -962,16 +1066,29 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         sc = shortcut.view(-1, H)
         latent = self.down_proj.forward(sc, loras=loras)  # replicated
         sel, rw = self._route(x)
-        partial = torch.zeros((x.shape[0], self.latent), dtype=x.dtype, device=x.device)
-        expert_mask = F.one_hot(sel, num_classes=self.num_experts).permute(2, 1, 0)
-        for e in range(self.num_experts):
-            idx, top_x = torch.where(expert_mask[e])
-            if top_x.shape[0] == 0:
-                continue
-            cur = latent[top_x]
-            h = _clamped_relu2(self.w1[e].forward(cur, loras=loras), self.clamp)
-            d = self.w2[e].forward(h, loras=loras)
-            partial.index_add_(0, top_x, (d * rw[top_x, idx, None]).to(partial.dtype))
+        rows = x.shape[0]
+        if getattr(self, "_fused", None) is not None and rows <= 4 \
+                and not intermediates and loras is None:
+            # Fixed-shape fused expert loop (graph-safe). rw scattered into a
+            # persistent (rows, E) buffer; weighted partials accumulate into a
+            # persistent pre-zeroed (rows, latent) buffer for the allreduce.
+            rwbuf = self._fused_rw[:rows]
+            rwbuf.zero_()
+            rwbuf.scatter_(1, sel, rw)
+            partial = self._fused_partial[:rows]
+            partial.zero_()
+            ext_c.q_nemo_moe_forward_(self._fused, latent, rwbuf, partial)
+        else:
+            partial = torch.zeros((rows, self.latent), dtype=x.dtype, device=x.device)
+            expert_mask = F.one_hot(sel, num_classes=self.num_experts).permute(2, 1, 0)
+            for e in range(self.num_experts):
+                idx, top_x = torch.where(expert_mask[e])
+                if top_x.shape[0] == 0:
+                    continue
+                cur = latent[top_x]
+                h = _clamped_relu2(self.w1[e].forward(cur, loras=loras), self.clamp)
+                d = self.w2[e].forward(h, loras=loras)
+                partial.index_add_(0, top_x, (d * rw[top_x, idx, None]).to(partial.dtype))
         out = ctx.all_reduce_hidden(partial, "moe")
         routed = self.up_proj.forward(_rms_norm(out, self.routed_norm_w, self.eps), loras=loras)
         sh = _clamped_relu2(self.shared_w1.forward(x, loras=loras), self.clamp)

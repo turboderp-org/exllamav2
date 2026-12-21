@@ -435,6 +435,106 @@ void QMoEMLP::forward_
     }
 }
 
+// NemoChonk clamped-relu² activation: out = relu(fp16(scale*tanh(fp32(x)/scale)))².
+// Bit-exact vs the torch reference (_clamped_relu2): tanh+scale in fp32, rounded to
+// fp16 BEFORE the square; the fp16 square equals fp32 product of the rounded value
+// re-rounded (11-bit mantissa product is exact in fp32). Rows with zero routing
+// weight are skipped (their temp_a holds stale data; the w2 GEMM skips them too).
+__global__ void nemo_clamped_relu2_kernel
+(
+    half* __restrict__ x,
+    int rows,
+    int dim,
+    const half* __restrict__ r_weights,
+    int r_weights_stride,
+    float scale
+)
+{
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    if (r_weights && !*((const uint16_t*) (r_weights + row * r_weights_stride))) return;
+
+    half2* x2 = (half2*) (x + row * dim);
+    int n2 = dim / 2;
+    float inv_scale = 1.0f / scale;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n2; i += gridDim.x * blockDim.x)
+    {
+        half2 v = x2[i];
+        float a0 = __half2float(v.x);
+        float a1 = __half2float(v.y);
+        float c0 = scale * tanhf(a0 * inv_scale);
+        float c1 = scale * tanhf(a1 * inv_scale);
+        half h0 = __float2half_rn(c0);
+        half h1 = __float2half_rn(c1);
+        float f0 = __half2float(h0);
+        float f1 = __half2float(h1);
+        float r0 = f0 > 0.0f ? f0 * f0 : 0.0f;
+        float r1 = f1 > 0.0f ? f1 * f1 : 0.0f;
+        half2 o;
+        o.x = __float2half_rn(r0);
+        o.y = __float2half_rn(r1);
+        x2[i] = o;
+    }
+}
+
+QNemoMoE::QNemoMoE
+(
+    std::vector<QMatrix*>& _w1,
+    std::vector<QMatrix*>& _w2,
+    half* _temp_a,
+    half* _temp_dq,
+    int _num_experts,
+    int _max_rows,
+    int _latent,
+    float _clamp_scale
+):
+    w1(_w1),
+    w2(_w2),
+    temp_a(_temp_a),
+    temp_dq(_temp_dq),
+    num_experts(_num_experts),
+    max_rows(_max_rows),
+    latent(_latent),
+    clamp_scale(_clamp_scale)
+{
+}
+
+QNemoMoE::~QNemoMoE() {
+}
+
+void QNemoMoE::forward_
+(
+    cudaStream_t stream,
+    cublasHandle_t cublas_handle,
+    const half* x,
+    half* out,
+    const half* rw,
+    int rows
+)
+{
+    // Fixed-shape loop over ALL experts; the r_weights early-exit in the GEMM kernel
+    // (q_gemm_kernel.cuh: `if (!any_w) return;` before any weight read) makes inactive
+    // experts cost only the launch, so weight bandwidth is active-experts-only and the
+    // whole loop bakes into a CUDA graph with no host sync.
+    int inter = w1[0]->width;
+
+    dim3 blockDim, gridDim;
+    blockDim.x = THREADS_X;
+    blockDim.y = THREADS_Y;
+    gridDim.x = DIVIDE(inter / 2, THREADS_X);
+    gridDim.y = DIVIDE(rows, THREADS_Y);
+
+    for (int i = 0; i < num_experts; i++)
+    {
+        gemm_half_q_half_cuda(stream, cublas_handle, x, w1[i], temp_a, rows, inter, latent,
+                              true, temp_dq, true, rw + i, num_experts, false);
+        nemo_clamped_relu2_kernel<<<gridDim, blockDim, 0, stream>>>(temp_a, rows, inter,
+                              rw + i, num_experts, clamp_scale);
+        gemm_half_q_half_cuda(stream, cublas_handle, temp_a, w2[i], out, rows, latent, inter,
+                              false, temp_dq, true, rw + i, num_experts, true);
+    }
+}
+
 // Fused decode MLP activation: out = clamp(act(gate) * up, +-65504) with FP32
 // intermediates, fp16 in/out. Replaces the 6-kernel torch chain (cast -> act ->
 // cast -> mul -> clamp -> cast) that dominated the decode elementwise launch

@@ -194,6 +194,54 @@ private:
 
 // ---------------------------------------------------------------------------------
 
+// NemoChonk latent-MoE decode (rank-local TP shards). Fixed-shape expert loop with
+// routing-weight early-exit -> CUDA-graph safe. Routing (sigmoid+bias top-k renorm)
+// is computed upstream in torch and passed as a (rows, num_experts) fp16 matrix;
+// experts are single-w1 clamped-relu² FFNs over the latent dim. w1 is column-sharded
+// (inter local), w2 row-sharded (full latent out); the weighted partial sums land in
+// `out` (pre-zeroed) for the caller's all_reduce_hidden.
+class QNemoMoE
+{
+public:
+
+    std::vector<QMatrix*> w1;
+    std::vector<QMatrix*> w2;
+
+    half* temp_a;
+    half* temp_dq;
+
+    int num_experts;
+    int max_rows;
+    int latent;
+    float clamp_scale;
+
+    QNemoMoE
+    (
+        std::vector<QMatrix*>& _w1,
+        std::vector<QMatrix*>& _w2,
+        half* _temp_a,
+        half* _temp_dq,
+        int _num_experts,
+        int _max_rows,
+        int _latent,
+        float _clamp_scale
+    );
+
+    ~QNemoMoE();
+
+    void forward_
+    (
+        cudaStream_t stream,
+        cublasHandle_t cublas_handle,
+        const half* x,
+        half* out,
+        const half* rw,
+        int rows
+    );
+};
+
+// ---------------------------------------------------------------------------------
+
 void act_mul_cuda
 (
     cudaStream_t stream,
