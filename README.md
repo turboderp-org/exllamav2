@@ -122,6 +122,16 @@ and the MTP draft CUDA graphs are Linux-only** (NCCL and CUDA IPC do not exist o
 
 Prerequisites: Python 3.12, Visual Studio 2022 Build Tools (C++ workload), a CUDA toolkit
 matching your torch build (`nvcc` on `PATH`).
+For native Windows JIT builds, the C++ toolchain must support C++17 (the thread pool uses
+`std::invoke_result_t`). Install the MSVC x64 C++ build tools and Windows SDK, and initialize
+an x64 Developer Command Prompt before building. The following combination was tested for
+single-GPU EXL2.5 quantization on Blackwell (RTX PRO 6000, SM 12.0): Visual Studio 2022
+17.11.4 / MSVC v143 14.41.34120, Python 3.11, PyTorch 2.13.0+cu130, CUDA Toolkit 13.0,
+and `TORCH_CUDA_ARCH_LIST=12.0`. This is a known-working combination, not a minimum version
+requirement. VS 2026's newer toolset produced an NVCC host compiler crash in this test;
+use a CUDA-supported host compiler instead. Do not reuse an Ampere-only architecture list
+for Blackwell.
+
 
 ```powershell
 # CUDA torch for Windows — pinned to match the flash-attn wheel below
