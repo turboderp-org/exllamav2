@@ -114,9 +114,12 @@ def test_observe_then_force_round():
 
     drv = MTPMPBatchDriver.__new__(MTPMPBatchDriver)
     drv.pg = PG()
+    # _force_round branches on the drafter kind (DFlash aux re-feed vs plain);
+    # the bare driver needs a stub for that attribute (non-DFlash path).
+    drv.drafter = SimpleNamespace(is_dflash=False)
     drv.rows = {0: {"budget": b, "forcing": True, "pending": [],
                     "tokens": [0, 2, 3, 4], "n_prompt": 1}}
-    drv._first_bonus = lambda lg, s, t, q, ban, filters=None, top_k=0: (int(lg.argmax()), None)
+    drv._first_bonus = lambda lg, s, t, q, ban, filters=None, top_k=0, rng=None: (int(lg.argmax()), None)
     drv._force_round([0], {0: None}, tok, {0: None}, {0: [F()]})
     row = drv.rows[0]
     # Resume bonus is queued for emission alongside the closer (pending_bonus
@@ -149,9 +152,10 @@ def test_force_multi_token_queue():
 
     drv = MTPMPBatchDriver.__new__(MTPMPBatchDriver)
     drv.pg = PG()
+    drv.drafter = SimpleNamespace(is_dflash=False)  # see test_observe_then_force_round
     drv.rows = {0: {"budget": b, "forcing": True, "pending": [],
                     "tokens": [0, 2, 3, 4], "n_prompt": 1}}
-    drv._first_bonus = lambda lg, s, t, q, ban, filters=None, top_k=0: (int(lg.argmax()), None)
+    drv._first_bonus = lambda lg, s, t, q, ban, filters=None, top_k=0, rng=None: (int(lg.argmax()), None)
     drv._force_round([0], {0: None}, tok, {0: None}, None)
     row = drv.rows[0]
     check("round 1 commits closer", row["pending"] == [1])

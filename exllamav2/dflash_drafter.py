@@ -82,6 +82,49 @@ _DFLASH_SOFTCAP = 30.0
 _PAGE = 128          # FlashInfer page size (fork-wide convention)
 _CTX_CHUNK = 2048    # context-feed GEMM chunk (bounds the fc transient VRAM)
 
+_STALE_DBG = None
+
+
+def _dflash_stale_dbg():
+    # EXL2_DFLASH_STALE_DBG=1: print when a draft window is clamped past
+    # rolled-back ring content (prompt-cache restore/reuse/partial on a row the
+    # previous job generated past). Default OFF.
+    global _STALE_DBG
+    if _STALE_DBG is None:
+        _STALE_DBG = os.environ.get("EXL2_DFLASH_STALE_DBG", "0") == "1"
+    return _STALE_DBG
+
+
+def _dflash_stale_start(ring, ctx, hi, start, pos, q_len):
+    """Clamp a draft read window past rolled-back ring content (post-trim rows).
+
+    A ring slot holds the K/V of the position LAST FED to it. After a rewind
+    (trim on prompt-cache reuse/restore/partial) the high-water mark ``hi``
+    (max position ever fed) exceeds the committed ``ctx``. For any read at
+    logical p < ctx the slot's content is some p + j*ring (j >= 0); it equals
+    p (correct) iff no later position of the class was fed, i.e. iff
+    p + ring >= hi. So the wrong-read region is EXACTLY the prefix
+    [0, hi - ring): every position below hi - ring reads a later position's
+    K/V (the previous job's rolled-back tail, including its <|eot|> close),
+    every position at/above it reads its own. (A later lower-position rewrite
+    -- the re-prefilled tail [B, ctx) -- only ever FIXES its own positions, and
+    a p < ctx shadowed from below would need a feed span >= ring, impossible:
+    feed chunks are < ring.)
+
+    The clamp therefore just skips the prefix part that lies in the window:
+    start' = max(start, min(hi - ring, end)). ``hi <= ctx`` (nothing rolled
+    back): no-op. ``hi - ring >= end`` (the whole ring is rolled back): the
+    window degrades to the block's own slots [pos, pos+q_len), which the round
+    writes before the read. Returns the clamped start (>= start, <= end).
+    """
+    if ring is None or hi <= ctx:
+        return start
+    end = pos + q_len
+    wrong_end = hi - ring
+    if wrong_end > start:
+        return min(wrong_end, end)
+    return start
+
 
 def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Fused weighted RMSNorm (fp32 reduce), same math as the target's norms."""
@@ -203,6 +246,11 @@ class DFlashDrafter:
         self._ring_len = 0
         self._ring_phys = None
         self._ctx_len = [0]      # per-row committed context length (== target pos)
+        # Per-row ring high-water mark: max position ever fed to the ring. A trim
+        # (prompt-cache restore/reuse/partial) rewinds _ctx_len but the rolled-back
+        # span [ctx_len, ring_hi) still occupies ring slots until overwritten; the
+        # draft window clamp (_dflash_stale_start) uses it to skip that content.
+        self._ring_hi = [0]
         self._last_aux_store = [None]  # per-row (1, n_features*hidden) CPU aux row
 
         # RoPE tables (own theta/hd, NEOX), built in alloc_kv.
@@ -680,6 +728,7 @@ class DFlashDrafter:
         self.max_batch = max(1, int(max_batch))
         self._cur_row = 0
         self._ctx_len = [0] * self.max_batch
+        self._ring_hi = [0] * self.max_batch
         self._last_aux_store = [None] * self.max_batch
         nkv, hd = self.num_kv_heads, self.head_dim
         # INT8-primary draft KV (mtp_kv_cache: int8 -> EXL2_EAGLE_KV): per-(token,
@@ -741,6 +790,7 @@ class DFlashDrafter:
         if getattr(self, "_tp_enabled", False):
             self.reset_tp(self._cur_row)
         self.ctx_len = 0
+        self._ring_hi[self._cur_row] = 0
         self._last_aux = None
 
     def trim(self, n: int):
@@ -798,6 +848,7 @@ class DFlashDrafter:
                     self.k_cache[li][p0 + s : p0 + e].copy_(k)
                     self.v_cache[li][p0 + s : p0 + e].copy_(kv[:, li, 1])
         self.ctx_len = p0 + rows
+        self._ring_hi[self._cur_row] = max(self._ring_hi[self._cur_row], p0 + rows)
         # CPU invariant: the mode-A re-feed cats this row with the verify aux,
         # which always arrives on CPU from the pipe boundary (dflash3.txt:
         # cuda:0 vs cpu cat mismatch). 64 KB -- device residency buys nothing.
@@ -873,6 +924,9 @@ class DFlashDrafter:
                     self._k_scale[li][dst, :n].copy_(self._k_scale[li][src, :n])
                     self._v_scale[li][dst, :n].copy_(self._v_scale[li][src, :n])
         self._ctx_len[dst] = min(n, self._ctx_len[src])
+        # Adopt the source's high-water mark: the clone copied src's ring slots, so
+        # src's rolled-back span (if any) shadows the same positions in dst.
+        self._ring_hi[dst] = self._ring_hi[src]
         self._last_aux_store[dst] = (self._last_aux_store[src].clone()
                                      if self._last_aux_store[src] is not None else None)
 
@@ -927,6 +981,16 @@ class DFlashDrafter:
             return
         n = min(int(p), int(bundle["ctx_len"]))
         if self._ring:
+            # The destination row may still hold a DIFFERENT lineage's ring
+            # (cold imports land on idle slots): zero it so a deeply truncated
+            # import (window reaching below the restored span) reads neutral
+            # zeros, never foreign content. Mirrors the _dtp_import contract.
+            for li in range(self.num_hidden_layers):
+                self._k_store[li][row].zero_()
+                self._v_store[li][row].zero_()
+                if self._kv_int8:
+                    self._k_scale[li][row].zero_()
+                    self._v_scale[li][row].zero_()
             # Bundle rows are logical (oldest -> newest) covering source positions
             # [ctx_len_b - take_b, ctx_len_b). Restore the rows below p at their
             # ABSOLUTE positions (same modulo mapping on every row).
@@ -948,6 +1012,9 @@ class DFlashDrafter:
                     self._k_scale[li][row, :n].copy_(bundle["ks"][li][:n].to(self.dev, non_blocking=True))
                     self._v_scale[li][row, :n].copy_(bundle["vs"][li][:n].to(self.dev, non_blocking=True))
         self._ctx_len[row] = n
+        # The ring now holds exactly [0, n) of this lineage (restored + zeros):
+        # reset the high-water mark so no phantom stale band is clamped.
+        self._ring_hi[row] = n
         if n >= int(bundle["ctx_len"]) and bundle.get("last_aux") is not None:
             self._last_aux_store[row] = bundle["last_aux"].clone()
         else:
@@ -1239,7 +1306,8 @@ class DFlashDrafter:
         pos+1 .. pos+window and their argmax logits are the drafted tokens.
         """
         if getattr(self, "_tp_enabled", False):
-            return self.draft_window_tp(last_token, pos, window)
+            return self.draft_window_tp(last_token, pos, window, draft_temp=draft_temp,
+                                        rng=rng, return_qinfo=return_qinfo)
         assert self.k_cache is not None and (self.head is not None or self._head_q is not None), \
             "DFlash drafter not enabled (alloc_kv/set_head)"
         assert pos in (self.ctx_len, self.ctx_len - 1), \
@@ -1261,6 +1329,17 @@ class DFlashDrafter:
                 # Logical attention window: the oldest key query 0 can attend is
                 # pos - (sliding_window - 1); the block extends to pos + q_len.
                 start = max(0, pos - (self.sliding_window - 1))
+                # Trimmed rows (prompt-cache restore/reuse/partial): the previous
+                # job's rolled-back tail still occupies ring slots and would be
+                # read as context -- clamp the window past the stale band.
+                _start0 = start
+                start = _dflash_stale_start(
+                    self._ring, self.ctx_len, self._ring_hi[self._cur_row], start, pos, q_len)
+                if start != _start0 and _dflash_stale_dbg():
+                    print(f"[dflash] row {self._cur_row} draft window clamped "
+                          f"{_start0}->{start} past rolled-back ring content "
+                          f"(ctx {self.ctx_len}, hi {self._ring_hi[self._cur_row]})",
+                          flush=True)
                 length = pos + q_len - start
                 self._ring_start = start
                 self._ring_len = length
@@ -1483,6 +1562,15 @@ class DFlashDrafter:
         window = self.num_draft_tokens if window is None else int(window)
         q_len = window + 1
         anchor = int(last_token.item())
+        if st["C"]["ring"] is not None:
+            _st0 = max(0, pos - (st["C"]["sw"] - 1))
+            _st1 = _dflash_stale_start(st["C"]["ring"], self._ctx_len[self._cur_row],
+                                       self._ring_hi[self._cur_row], _st0, pos, q_len)
+            if _st1 != _st0 and _dflash_stale_dbg():
+                print(f"[dflash] row {self._cur_row} draft window clamped "
+                      f"{_st0}->{_st1} past rolled-back ring content (TP) "
+                      f"(ctx {self._ctx_len[self._cur_row]}, "
+                      f"hi {self._ring_hi[self._cur_row]})", flush=True)
         # Trigger the workers to enter the lockstep draft (plan + broadcast recv +
         # layers + head AG), then run the master's share in the same collective order.
         self._tp_pg.fanout_dflash_tp_draft(self._cur_row, anchor, pos, window)
@@ -1543,6 +1631,9 @@ class DFlashDrafter:
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
         self._ctx_len[self._cur_row] = p0 + rows
+        self._ring_hi[self._cur_row] = max(self._ring_hi[self._cur_row], p0 + rows)
+        st["ctx_len"][self._cur_row] = p0 + rows
+        st["ring_hi"][self._cur_row] = self._ring_hi[self._cur_row]
         self._last_aux_store[self._cur_row] = aux[-1:].to("cpu", dtype=torch.half).clone()
 
     def feed_verify_tp(self, vaux, m_acc, pos, mode_b):
@@ -1565,6 +1656,9 @@ class DFlashDrafter:
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
         self._ctx_len[dst] = min(n, self._ctx_len[src])
+        self._ring_hi[dst] = self._ring_hi[src]
+        self._tp_st["ctx_len"][dst] = self._ctx_len[dst]
+        self._tp_st["ring_hi"][dst] = self._ring_hi[dst]
         self._last_aux_store[dst] = (self._last_aux_store[src].clone()
                                      if self._last_aux_store[src] is not None else None)
 
@@ -1594,6 +1688,9 @@ class DFlashDrafter:
             for rr in range(1, self._tp_world):
                 self._tp_pg.workers[rr].recv()
             self._ctx_len[row] = 0
+            self._ring_hi[row] = 0
+            self._tp_st["ctx_len"][row] = 0
+            self._tp_st["ring_hi"][row] = 0
             self._last_aux_store[row] = None
             return
         nl = self._tp_nkv_loc
@@ -1613,6 +1710,11 @@ class DFlashDrafter:
             self._tp_pg.workers[rr].recv()
         n = min(int(p), int(bundle["ctx_len"]))
         self._ctx_len[row] = n
+        # _dtp_import zeroed the row's ring first: the ring now holds exactly
+        # [0, n) of this lineage -- reset the high-water mark accordingly.
+        self._ring_hi[row] = n
+        self._tp_st["ctx_len"][row] = n
+        self._tp_st["ring_hi"][row] = n
         if n >= int(bundle["ctx_len"]) and bundle.get("last_aux") is not None:
             self._last_aux_store[row] = bundle["last_aux"].clone()
         else:
@@ -1622,11 +1724,17 @@ class DFlashDrafter:
         self._tp_pg.fanout_dflash_tp_reset(row)
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
+        self._tp_st["ctx_len"][row] = 0
+        self._tp_st["ring_hi"][row] = 0
 
     def trim_tp(self, row, n):
         self._tp_pg.fanout_dflash_tp_trim(row, n)
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
+        # Mirror the class bookkeeping into the master TP state (the plan reads
+        # st["ctx_len"]); ring_hi is deliberately NOT touched -- that is what
+        # marks the rolled-back span for the draft window clamp.
+        self._tp_st["ctx_len"][row] = min(self._tp_st["ctx_len"][row], n)
 
 
 # ---------------------------------------------------------------------- TP helpers
@@ -1802,6 +1910,9 @@ def dflash_tp_make_state(weights, repl, cfg, dev, rank, group, head_fn, head_gat
         "head_fn": head_fn, "head_gather": head_gather,
         "cur_row": 0, "ring_start": 0, "ring_len": 0,
         "ctx_len": [0] * mb,
+        # Per-row ring high-water mark (max position ever fed): the draft window
+        # clamp (_dflash_stale_start) skips rolled-back content after a trim.
+        "ring_hi": [0] * mb,
     }
     return st
 
@@ -1958,6 +2069,11 @@ def _dtp_plan_ring(st, pos, q_len):
     nq_loc, nkv_loc, hd = C["nq_loc"], C["nkv_loc"], C["hd"]
     if ring:
         start = max(0, pos - (C["sw"] - 1))
+        # Trimmed rows (prompt-cache restore/reuse/partial): clamp the window past
+        # the rolled-back ring band (the master and every worker share the same
+        # slot mapping and bookkeeping, so all ranks plan the identical window).
+        start = _dflash_stale_start(ring, st["ctx_len"][st["cur_row"]],
+                                    st["ring_hi"][st["cur_row"]], start, pos, q_len)
         length = pos + q_len - start
         st["ring_start"] = start
         st["ring_len"] = length
@@ -2130,12 +2246,31 @@ def _dtp_export(st, row, n):
 
 def _dtp_import(st, row, bundle, p):
     C = st["C"]
+    L = C["num_layers"]
     if bundle is None:
+        if C["ring"]:
+            # Clear the row's ring: the caller resets its bookkeeping to 0, and a
+            # later feed starts at 0 -- foreign content must not linger.
+            for li in range(L):
+                st["k_store"][li][row].zero_()
+                st["v_store"][li][row].zero_()
+                if C["kv_int8"]:
+                    st["k_scale"][li][row].zero_()
+                    st["v_scale"][li][row].zero_()
         return
     n = min(int(p), int(bundle["ctx_len"]))
     ring = C["ring"]
-    L = C["num_layers"]
     if ring:
+        # The destination row may still hold a DIFFERENT lineage's ring (cold
+        # imports land on idle slots): zero it so a deeply truncated import
+        # (window reaching below the restored span) reads neutral zeros, never
+        # foreign content. The caller resets ring_hi to n afterwards.
+        for li in range(L):
+            st["k_store"][li][row].zero_()
+            st["v_store"][li][row].zero_()
+            if C["kv_int8"]:
+                st["k_scale"][li][row].zero_()
+                st["v_scale"][li][row].zero_()
         take_b = bundle["k"][0].shape[0]
         base = int(bundle["ctx_len"]) - take_b
         keep = max(0, min(n - base, take_b))

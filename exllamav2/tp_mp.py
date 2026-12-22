@@ -1533,6 +1533,9 @@ def _worker_dflash_tp_feed(ctx, row, p0, rows):
             dist.broadcast(chunk, src=0, group=st["group"])
             _dtp_feed_chunk(st, chunk, p0 + s, e - s)
     st["ctx_len"][row] = p0 + rows
+    # Ring high-water mark (draft window stale-band clamp): the ring slots hold
+    # content up to the highest fed position, which survives a later trim.
+    st["ring_hi"][row] = max(st["ring_hi"][row], p0 + rows)
     return None
 
 
@@ -1541,6 +1544,9 @@ def _worker_dflash_tp_clone(ctx, src, dst, n):
     st = ctx["dflash_tp"]
     _dtp_clone(st, src, dst, n)
     st["ctx_len"][dst] = min(n, st["ctx_len"][src])
+    # Adopt the source's high-water mark (the clone copied src's ring slots, so
+    # src's rolled-back span, if any, shadows the same positions in dst).
+    st["ring_hi"][dst] = st["ring_hi"][src]
     return None
 
 
@@ -1554,11 +1560,16 @@ def _worker_dflash_tp_import(ctx, row, p, bundle):
     st = ctx["dflash_tp"]
     _dtp_import(st, row, bundle, p)
     st["ctx_len"][row] = min(int(p), int(bundle["ctx_len"])) if bundle is not None else 0
+    # _dtp_import zeroed the row's ring first: it now holds exactly [0, ctx_len)
+    # of the imported lineage -- reset the high-water mark to match.
+    st["ring_hi"][row] = st["ctx_len"][row]
     return None
 
 
 def _worker_dflash_tp_reset(ctx, row):
-    ctx["dflash_tp"]["ctx_len"][row] = 0
+    st = ctx["dflash_tp"]
+    st["ctx_len"][row] = 0
+    st["ring_hi"][row] = 0
     return None
 
 
