@@ -749,6 +749,19 @@ class MTPMPDriver:
 
 
 _accept_pool = None
+_accept_threads_set = False
+
+
+def _set_accept_threads():
+    # torch.set_num_threads is PROCESS-GLOBAL and re-initializes the intra-op
+    # thread pool; it is NOT safe to call concurrently. Set it ONCE (before the
+    # pool fans out), never per precompute call: at B>1 several accept workers
+    # used to call it simultaneously every round, racing the OMP runtime into a
+    # 100%-CPU spin-contend with the GPUs idle (the concurrent-request stall).
+    global _accept_threads_set
+    if not _accept_threads_set:
+        torch.set_num_threads(4)
+        _accept_threads_set = True
 
 
 def _get_accept_pool():
@@ -760,6 +773,7 @@ def _get_accept_pool():
     unchanged. At B=4 the serial accept was ~9 ms/round; threaded it is ~1 ms."""
     global _accept_pool
     if _accept_pool is None:
+        _set_accept_threads()
         from concurrent.futures import ThreadPoolExecutor
         _accept_pool = ThreadPoolExecutor(
             max_workers=min(8, os.cpu_count() or 4), thread_name_prefix="mtp-accept")
@@ -822,12 +836,12 @@ def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
     non-exotic sampler pipeline is inlined here (eligibility guarantees no
     penalties/exotic modifiers) to keep the ext call's output buffer reusable;
     the serial fallback keeps using MTPMPDriver._dense_probs verbatim."""
-    # torch defaults to one intra-op thread per core (32 here); 4 concurrent workers
-    # would oversubscribe 128 OMP threads and spin-contend. 4 threads/worker keeps the
-    # vocab-sized cumsum/div/where glue fast while total threads (4 workers x 4) stay
-    # within the core count. Process-global setting; the scheduler's own CPU torch ops
-    # are tiny and unaffected.
-    torch.set_num_threads(4)
+    # 4 intra-op threads keeps the vocab-sized cumsum/div/where glue fast without
+    # oversubscribing OMP across workers. Set ONCE via the latch (process-global;
+    # calling torch.set_num_threads concurrently from the B>1 accept workers raced
+    # the OMP runtime into a 100%-CPU spin -- the concurrent-request stall). The
+    # serial (B=1) path lands here too, so the latch covers it without the pool.
+    _set_accept_threads()
     from exllamav2.ext import exllamav2_ext as ext_c
     V = vl.shape[-1]
     buf = getattr(_accept_tls, "buf", None)
@@ -1492,7 +1506,8 @@ class MTPMPBatchDriver:
         _temps = None
         _rngs = None
         _qinfos = None
-        if getattr(self.drafter, "is_dflash", False) and W > 0:
+        if getattr(self.drafter, "is_dflash", False) and W > 0 \
+                and os.environ.get("EXL2_DFLASH_SAMPLE", "1") != "0":
             _tl = []
             _any = False
             for bi, r in enumerate(rows):
