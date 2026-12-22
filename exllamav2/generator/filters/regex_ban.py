@@ -1008,11 +1008,30 @@ class RegexBanFilter(ExLlamaV2Filter):
         boundary (tail ends with a proper prefix of the literal)."""
         eng = self.engine
         split = set()
+        fc = eng.first_char_index()
         for l in lits:
             ll = l.lower()
+            sig = eng.sig_map[pi].get(l)
             for k in range(1, len(ll)):
                 if qfold.endswith(ll[:k]):
-                    split.update(eng.containing(ll[k:]))
+                    suffix = ll[k:]
+                    # A boundary-split completion continues the literal IMMEDIATELY,
+                    # so the candidate text must START with the suffix -- q already
+                    # supplies the prefix. containing(suffix) alone is a vast
+                    # superset (suffix "t" from the antislop "it" split matches every
+                    # token with a "t" ANYWHERE, ~69k), which exploded the per-token
+                    # full-pattern tests. Restrict to suffix-initial tokens, then to
+                    # those whose reconstructed literal (prefix+candidate) still
+                    # satisfies the literal's mandatory-continuation signature --
+                    # both sound (a split completion must form the literal + its
+                    # required continuation); other completion paths ride `cand`.
+                    cands = [i for i in fc.get(suffix[0], ())
+                             if eng.folded[i].startswith(suffix)]
+                    if sig is not None:
+                        pre = ll[:k]
+                        cands = [i for i in cands
+                                 if sig.search(pre + eng.folded[i]) is not None]
+                    split.update(cands)
         return split
 
     def _detour_candidates(self, pi):
