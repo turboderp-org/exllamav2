@@ -37,6 +37,13 @@ class ExLlamaV2ReasoningBudget:
         self.message = getattr(gen_settings, "reasoning_budget_message", "") or ""
         self.start_tag = getattr(gen_settings, "reasoning_start_tag", None)
         self.end_tag = getattr(gen_settings, "reasoning_end_tag", None)
+        # Muse recipient channels close by transitioning to a NEW channel header
+        # (" to=<tool/user><|message|>"), not always by the end_tag (<|eom|>).
+        # Without this the observer stays in_reasoning across the transition and
+        # counts tool/answer tokens against the thought cap, forcing the closer
+        # mid-tool-call (truncating long write_file content). A new channel header
+        # ends the thought phase cleanly (no force).
+        self.channel_tag = getattr(gen_settings, "reasoning_channel_tag", None)
         self.in_reasoning = bool(getattr(gen_settings, "reasoning_budget_start_open", False))
         self.count = 0
         self.spent = False
@@ -99,6 +106,14 @@ class ExLlamaV2ReasoningBudget:
         window = self.tokenizer.decode(torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True)
         if self.end_tag in window:
             # Model closed the channel itself -- the budget no longer applies.
+            self.in_reasoning = False
+            self.spent = True
+            return
+        if self.channel_tag and self.count > 1 and self.channel_tag in window:
+            # Muse: a NEW recipient channel header (" to=<tool/user><|message|>")
+            # ends the thought phase even without <|eom|>. The opener's own header
+            # is behind the arm-reset frontier, so a header here is a transition
+            # (to the answer or a tool call) -- stop counting, never force mid-call.
             self.in_reasoning = False
             self.spent = True
             return
