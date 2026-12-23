@@ -1955,6 +1955,16 @@ def dflash_tp_make_state(weights, repl, cfg, dev, rank, group, head_fn, head_gat
         "sin": repl["sin"], "cos": repl["cos"],
         "k_store": k_store, "v_store": v_store, "k_scale": k_scale, "v_scale": v_scale,
         "kv_deq_k": kv_deq_k, "kv_deq_v": kv_deq_v,
+        # Incremental dequant cache (EXL2_DFLASH_TP_DEQ_CACHE=1, default OFF):
+        # dequantized ring in slot order, updated only for slots written since
+        # the last dequant. Allocated only when enabled; _dtp_deq_ring falls
+        # back to the full gather when these are absent.
+        "deq_slot_k": ([torch.zeros((mb, depth, nkv_loc, hd), dtype=torch.half, device=dev)
+                        for _ in range(L)] if os.environ.get("EXL2_DFLASH_TP_DEQ_CACHE", "0") == "1" and kv_int8 else None),
+        "deq_slot_v": ([torch.zeros((mb, depth, nkv_loc, hd), dtype=torch.half, device=dev)
+                        for _ in range(L)] if os.environ.get("EXL2_DFLASH_TP_DEQ_CACHE", "0") == "1" and kv_int8 else None),
+        "deq_dirty": [[[] for _ in range(mb)] for _ in range(L)],
+        "deq_stale": [[True] * mb for _ in range(L)],
         "wrap_swa": wrap_swa, "C": C, "group": group, "dev": dev,
         "head_fn": head_fn, "head_gather": head_gather,
         "cur_row": 0, "ring_start": 0, "ring_len": 0,
@@ -2092,6 +2102,10 @@ def _dtp_conv_finish(st, x, post_dyn, base, block_size):
     return _dtp_grouped_convolve(st, x, base[1], post_dyn, block_size)
 
 
+def _dtp_deq_cache_on(st):
+    return st.get("deq_slot_k") is not None and st.get("deq_slot_v") is not None
+
+
 def _dtp_kv_quant_store(st, li, k, v, p0, rows):
     r = st["cur_row"]
     ring = st["C"]["ring"]
@@ -2105,6 +2119,8 @@ def _dtp_kv_quant_store(st, li, k, v, p0, rows):
         st["v_store"][li][r, idx] = vq
         st["k_scale"][li][r, idx] = ks
         st["v_scale"][li][r, idx] = vs
+        if _dtp_deq_cache_on(st):
+            st["deq_dirty"][li][r].append((p0, rows))
     else:
         st["k_store"][li][r, p0:p0 + rows].copy_(kq)
         st["v_store"][li][r, p0:p0 + rows].copy_(vq)
@@ -2117,8 +2133,30 @@ def _dtp_deq_ring(st, li, start, length):
     ring = st["C"]["ring"]
     nkv_loc, hd = st["C"]["nkv_loc"], st["C"]["hd"]
     idx = torch.arange(start, start + length, device=st["dev"]) % ring
-    st["kv_deq_k"][:length].copy_(st["k_store"][li][r, idx].half() * st["k_scale"][li][r, idx])
-    st["kv_deq_v"][:length].copy_(st["v_store"][li][r, idx].half() * st["v_scale"][li][r, idx])
+    if _dtp_deq_cache_on(st) and ring:
+        # Incremental path: dequantize only slots written since the last
+        # dequant (feed ranges + this block's q_len rows) into the slot-order
+        # cache, then gather the window from the cache. Full dequant on the
+        # first use / after clone/import/reset (deq_stale).
+        if st["deq_stale"][li][r]:
+            all_idx = torch.arange(ring, device=st["dev"])
+            st["deq_slot_k"][li][r].copy_(
+                st["k_store"][li][r, all_idx].half() * st["k_scale"][li][r, all_idx])
+            st["deq_slot_v"][li][r].copy_(
+                st["v_store"][li][r, all_idx].half() * st["v_scale"][li][r, all_idx])
+            st["deq_stale"][li][r] = False
+        for _p0, _rows in st["deq_dirty"][li][r]:
+            _didx = torch.arange(_p0, _p0 + _rows, device=st["dev"]) % ring
+            st["deq_slot_k"][li][r, _didx].copy_(
+                st["k_store"][li][r, _didx].half() * st["k_scale"][li][r, _didx])
+            st["deq_slot_v"][li][r, _didx].copy_(
+                st["v_store"][li][r, _didx].half() * st["v_scale"][li][r, _didx])
+        st["deq_dirty"][li][r] = []
+        st["kv_deq_k"][:length].copy_(st["deq_slot_k"][li][r, idx])
+        st["kv_deq_v"][:length].copy_(st["deq_slot_v"][li][r, idx])
+    else:
+        st["kv_deq_k"][:length].copy_(st["k_store"][li][r, idx].half() * st["k_scale"][li][r, idx])
+        st["kv_deq_v"][:length].copy_(st["v_store"][li][r, idx].half() * st["v_scale"][li][r, idx])
     return (st["kv_deq_k"].view(-1, 1, nkv_loc, hd), st["kv_deq_v"].view(-1, 1, nkv_loc, hd))
 
 
@@ -2260,6 +2298,10 @@ def _dtp_clone(st, src, dst, n):
     C = st["C"]
     ring = C["ring"]
     L = C["num_layers"]
+    if _dtp_deq_cache_on(st):
+        for li in range(L):
+            st["deq_stale"][li][dst] = True
+            st["deq_dirty"][li][dst] = []
     if src == dst:
         return
     if ring:
@@ -2306,6 +2348,10 @@ def _dtp_export(st, row, n):
 def _dtp_import(st, row, bundle, p):
     C = st["C"]
     L = C["num_layers"]
+    if _dtp_deq_cache_on(st):
+        for li in range(L):
+            st["deq_stale"][li][row] = True
+            st["deq_dirty"][li][row] = []
     if bundle is None:
         if C["ring"]:
             # Clear the row's ring: the caller resets its bookkeeping to 0, and a
