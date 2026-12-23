@@ -3,8 +3,8 @@
 The v2 kernel is read once from the environment at first launch, so run this
 script twice as separate processes:
 
-    CUDA_VISIBLE_DEVICES=0 venv/bin/python mtp/int4_v2_bench.py   # v1
-    EXL2_MTP_INT4_V2=1 CUDA_VISIBLE_DEVICES=0 venv/bin/python mtp/int4_v2_bench.py  # v2
+    EXL2_MTP_INT4_V2=0 CUDA_VISIBLE_DEVICES=0 venv/bin/python mtp/int4_v2_bench.py   # v1
+    CUDA_VISIBLE_DEVICES=0 venv/bin/python mtp/int4_v2_bench.py   # v2 (default ON)
 
 It checks parity vs the dequant reference at the DFlash TP shard geometries
 (hidden 6656, intermediate 19968/4=4992, group 32, m=3 = W=2 draft q_len)

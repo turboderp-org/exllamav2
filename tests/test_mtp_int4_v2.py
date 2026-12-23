@@ -1,4 +1,4 @@
-"""CPU reference for the EXL2_MTP_INT4_V2 int4 GEMV kernel (mtp_int4.cu v2).
+"""CPU reference for the int4 GEMV v2 kernel (mtp_int4.cu, default ON via EXL2_MTP_INT4_V2).
 
 The CUDA kernel itself cannot run on CPU, so this test re-implements the
 v2 stripe partitioning exactly (16-weight uint64 stripes, lane*16 stepping
@@ -101,6 +101,28 @@ def test_v2_reference_parity_draft_geometries():
             got = int4_v2_reference(x, q, s, grp)
             assert got.shape == (m, N)
             assert _rel_l2(got, x @ deq.t()) < 5e-3, f"N={N} K={K} grp={grp} m={m}"
+
+
+def test_incremental_group_index_matches_division():
+    # The v2 kernel advances the scale group index incrementally instead of
+    # dividing k / group_size per stripe. Mirror its logic exactly and
+    # check it against the division for every lane, including groups that
+    # do not divide the 512 step (48: fallback path) and group == K.
+    for K, grp in ((4992, 32), (6656, 32), (1024, 16), (960, 48),
+                   (512, 512), (6656, 128)):
+        assert K % grp == 0 and grp % 16 == 0
+        for lane in range(32):
+            gi = (lane * 16) // grp
+            gs_divides_step = (512 % grp == 0)
+            gs_step = (512 // grp) if gs_divides_step else 0
+            k = lane * 16
+            while k + 16 <= K:
+                assert gi == k // grp, f"K={K} grp={grp} lane={lane} k={k}"
+                if gs_divides_step:
+                    gi += gs_step
+                else:
+                    gi = (k + 512) // grp
+                k += 512
 
 
 def test_tail_is_unreachable_under_dispatch_guards():

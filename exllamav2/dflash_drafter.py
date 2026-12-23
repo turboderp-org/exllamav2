@@ -392,12 +392,35 @@ class DFlashDrafter:
 
         dev = self.dev
 
+        # Resolve the weight mode BEFORE loading so the quantizable
+        # projections (fc + q/k/v/o/gate/up/down) can stay on CPU/RAM while
+        # they are quantized: previously every fp16 matrix was moved to the
+        # drafter device first and only then quantized in place, so GPU0
+        # held the full fp16 drafter (~5 GB) plus every packed matrix and
+        # the fp32 quant blocks on top of the target model (22 GB peak vs
+        # 18 GB finished). Norms / conv / selector weights are not
+        # quantized and still go straight to the device.
+        from exllamav2.weight_quant import resolve_weight_mode
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._q6_w = self._w_mode == "q6"
+        self._int8_w = self._w_mode == "int8"
+        self._int4_w = self._w_mode == "int4"
+        self._wq = {}   # id(packed weight) -> (q, s, group, bits)
+        _quant_mode = self._q6_w or self._int8_w or self._int4_w
+
         def g(key, dtype = torch.half):
             assert key in W, f"missing DFlash weight {key}"
-            return W[key].to(dev, dtype = dtype).contiguous()
+            t = W.pop(key)          # free the RAM copy as soon as it is used
+            return t.to(dev, dtype = dtype).contiguous()
+
+        def gq(key, dtype = torch.half):
+            # Quantizable matrix: CPU/RAM while quant mode, device in fp16 mode.
+            assert key in W, f"missing DFlash weight {key}"
+            t = W.pop(key)
+            return t.to("cpu" if _quant_mode else dev, dtype = dtype).contiguous()
 
         nft = len(self.target_layer_ids)
-        self.fc = g("fc.weight")                      # (hidden, nft*hidden)
+        self.fc = gq("fc.weight")                      # (hidden, nft*hidden)
         assert self.fc.shape == (self.hidden_size, nft * self.hidden_size), \
             f"fc shape {tuple(self.fc.shape)} != {(self.hidden_size, nft * self.hidden_size)}"
         self.hidden_norm = g("hidden_norm.weight")    # (hidden,)
@@ -408,8 +431,8 @@ class DFlashDrafter:
         for i in range(self.num_hidden_layers):
             prefix = f"layers.{i}"
             full = self.layer_types[i] == "full_attention"
-            k_proj = g(f"{prefix}.self_attn.k_proj.weight")
-            v_proj = g(f"{prefix}.self_attn.v_proj.weight")
+            k_proj = gq(f"{prefix}.self_attn.k_proj.weight")
+            v_proj = gq(f"{prefix}.self_attn.v_proj.weight")
             # Fused context-KV projection: one GEMM for all layers (vLLM's
             # precompute_and_store_context_kv pattern). Row order:
             # [layer0 K | layer0 V | layer1 K | ...].
@@ -419,16 +442,16 @@ class DFlashDrafter:
                 layer_idx = i,
                 is_full = full,
                 input_ln = g(f"{prefix}.input_layernorm.weight"),
-                q_proj = g(f"{prefix}.self_attn.q_proj.weight"),
+                q_proj = gq(f"{prefix}.self_attn.q_proj.weight"),
                 k_proj = k_proj,
                 v_proj = v_proj,
-                o_proj = g(f"{prefix}.self_attn.o_proj.weight"),
+                o_proj = gq(f"{prefix}.self_attn.o_proj.weight"),
                 q_norm = g(f"{prefix}.self_attn.q_norm.weight").repeat(self.num_q_heads, 1),
                 k_norm = g(f"{prefix}.self_attn.k_norm.weight").repeat(self.num_kv_heads, 1),
                 post_attn_ln = g(f"{prefix}.post_attention_layernorm.weight"),
-                gate = g(f"{prefix}.mlp.gate_proj.weight"),
-                up = g(f"{prefix}.mlp.up_proj.weight"),
-                down = g(f"{prefix}.mlp.down_proj.weight"),
+                gate = gq(f"{prefix}.mlp.gate_proj.weight"),
+                up = gq(f"{prefix}.mlp.up_proj.weight"),
+                down = gq(f"{prefix}.mlp.down_proj.weight"),
             ))
         self.fused_kv = torch.cat(kv_rows, dim = 0)   # (L*2*nkv*hd, hidden)
 
@@ -463,48 +486,57 @@ class DFlashDrafter:
         # per-round draft block (q_len <= 16) runs the fused mtp_*_gemm kernels;
         # large-m context-feed chunks use block-dequant + cuBLAS. int8 = per-group
         # 128, int4/q6 = per-group 32 (the same schemes as the EAGLE/Gemma drafters).
-        from exllamav2.weight_quant import resolve_weight_mode
-        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
-        self._q6_w = self._w_mode == "q6"
-        self._int8_w = self._w_mode == "int8"
-        self._int4_w = self._w_mode == "int4"
-        self._wq = {}   # id(packed weight) -> (q, s, group, bits)
-        if self._q6_w or self._int8_w or self._int4_w:
+        # In quant mode the projections above are still CPU-resident fp16 here;
+        # _quantize_weights packs them on CPU and moves only q/s to the device.
+        if _quant_mode:
             self._quantize_weights()
+        elif self.fused_kv.device.type != "cuda":
+            self.fused_kv = self.fused_kv.to(dev)
 
     def _quantize_weights(self):
+        # CPU/RAM-first: every projection is still a CPU fp16 tensor here
+        # (see _load_weights). Pack on CPU and transfer ONLY q/s to the
+        # device; the fp16 source is dropped as each matrix is replaced, so
+        # the device never holds fp16 + packed + fp32 quant blocks at once.
         from exllamav2.weight_quant import (quantize_q6, q6_group_for,
-            quantize_int8, int8_group_for, quantize_int4, int4_group_for)
+            quantize_int8, int8_group_for, quantize_int4, int4_group_for,
+            quantize_cpu_first)
         if self._q6_w:
             quant, group_for, bits = quantize_q6, q6_group_for, 6
         elif self._int8_w:
             quant, group_for, bits = quantize_int8, int8_group_for, 8
         else:
             quant, group_for, bits = quantize_int4, int4_group_for, 4
+        attrs = ("q_proj", "k_proj", "v_proj", "o_proj", "gate", "up", "down")
+        # Validate EVERY K before packing anything. The old code packed as
+        # it went and, on a grp==0 matrix, cleared _wq while leaving some
+        # matrices already replaced by packed tensors -- a corrupt mix.
+        # All-or-nothing: either every projection packs, or all stay fp16.
+        all_w = [self.fc] + [getattr(L, a) for L in self.layers for a in attrs]
+        if any(group_for(w.shape[1]) == 0 for w in all_w):
+            print(f"[dflash] {self._w_mode} needs a kernel-legal K "
+                  f"(q6: K%4, int8: K%128, int4: K%8); staying fp16", flush=True)
+            self._q6_w = self._int8_w = self._int4_w = False
+            self._w_mode = "fp16"
+            self._wq = {}
+            self.fc = self.fc.to(self.dev)
+            for L in self.layers:
+                for a in attrs:
+                    setattr(L, a, getattr(L, a).to(self.dev))
+            self.fused_kv = self.fused_kv.to(self.dev)
+            return
         n = 0
         with torch.inference_mode(False):
             def pack(w):
                 nonlocal n
-                grp = group_for(w.shape[1])
-                if grp == 0:
-                    return None
-                q, s = quant(w, grp)
-                self._wq[id(q)] = (q, s, grp, bits)
+                q, s = quantize_cpu_first(w, quant, group_for(w.shape[1]), self.dev)
+                self._wq[id(q)] = (q, s, group_for(w.shape[1]), bits)
                 n += 1
                 return q
             self.fc = pack(self.fc)
             for L in self.layers:
-                for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "gate", "up", "down"):
+                for attr in attrs:
                     setattr(L, attr, pack(getattr(L, attr)))
-            if self.fc is None or any(getattr(L, a) is None for L in self.layers
-                                      for a in ("q_proj", "k_proj", "v_proj", "o_proj",
-                                                "gate", "up", "down")):
-                print(f"[dflash] {self._w_mode} needs a kernel-legal K "
-                      f"(q6: K%4, int8: K%128, int4: K%8); staying fp16", flush=True)
-                self._q6_w = self._int8_w = self._int4_w = False
-                self._w_mode = "fp16"
-                self._wq = {}
-                return
             # fused_kv = concat of packed k/v rows; scales concat along dim 0. All
             # k/v share K=hidden and the same group, so per-row dequant stays correct.
             kv_rows, kv_scales = [], []
@@ -566,15 +598,16 @@ class DFlashDrafter:
         ~62% / ~quarter VRAM) instead of fp16 -- the fp16 full head was a master
         GPU OOM source at B>1. The sparse head rebuilds from dequantized rows."""
         from exllamav2.weight_quant import (resolve_weight_mode, quantize_int8,
-            quantize_q6, quantize_int4, int8_group_for, q6_group_for, int4_group_for)
+            quantize_q6, quantize_int4, int8_group_for, q6_group_for, int4_group_for,
+            quantize_cpu_first)
         self.head_padding = int(padding)
-        # Quantize BEFORE crossing to the GPU. The quantize helpers are pure
-        # torch (CPU-legal); the TP assembly hands us a CPU tensor. Moving the
-        # full fp16 head to the drafter device first (~2 GB at Muse vocab) just
-        # to quantize it was the load-time OOM even at gpu_split 16 — only the
-        # packed codes + scales (~4x smaller) need device memory. fp16 mode
-        # still moves the full copy (it IS the serving weight).
-        w = weight.to(dtype = torch.half).contiguous()
+        # Quantize BEFORE crossing to the GPU, on CPU/RAM regardless of the
+        # caller's device: the quantize helpers allocate fp32 blocks on
+        # w.device, so a GPU-resident fp16 head (~2 GB at Muse vocab) plus
+        # its quant blocks was the load-time OOM even at gpu_split 16. Only
+        # the packed codes + scales (~4x smaller) need device memory. fp16
+        # mode still moves the full copy (it IS the serving weight).
+        w = weight.detach().to(device = "cpu", dtype = torch.half).contiguous()
         _hmode = resolve_weight_mode("EXL2_HEAD_WEIGHTS", "EXL2_HEAD_INT8")
         K = w.shape[1]
         self._head_mode = "fp16"
@@ -583,18 +616,18 @@ class DFlashDrafter:
         self._head_group = 0
         if _hmode == "int8" and int8_group_for(K):
             self._head_group = int8_group_for(K)
-            _q, _s = quantize_int8(w, self._head_group)
-            self._head_q, self._head_s = _q.to(self.dev), _s.to(self.dev)
+            self._head_q, self._head_s = quantize_cpu_first(
+                w, quantize_int8, self._head_group, self.dev)
             self._head_mode = "int8"
         elif _hmode == "q6" and q6_group_for(K):
             self._head_group = q6_group_for(K)
-            _q, _s = quantize_q6(w, self._head_group)
-            self._head_q, self._head_s = _q.to(self.dev), _s.to(self.dev)
+            self._head_q, self._head_s = quantize_cpu_first(
+                w, quantize_q6, self._head_group, self.dev)
             self._head_mode = "q6"
         elif _hmode == "int4" and int4_group_for(K):
             self._head_group = int4_group_for(K)
-            _q, _s = quantize_int4(w, self._head_group)
-            self._head_q, self._head_s = _q.to(self.dev), _s.to(self.dev)
+            self._head_q, self._head_s = quantize_cpu_first(
+                w, quantize_int4, self._head_group, self.dev)
             self._head_mode = "int4"
         if self._head_mode == "fp16":
             self.head = w.to(self.dev)
@@ -639,10 +672,14 @@ class DFlashDrafter:
         return out.view(*shp[:-1], self._head_q.shape[0])
 
     def _head_rows(self, ids: torch.Tensor) -> torch.Tensor:
-        """Dequantized full-head rows for the sparse-head rebuild (cold path)."""
+        """Dequantized full-head rows for the sparse-head rebuild (cold path).
+
+        Dequantizes on CPU/RAM (the packed rows are copied to CPU first) so
+        the sparse-head rebuild can quantize on CPU too and only the final
+        packed subset crosses to the device; returns a CPU fp16 tensor."""
         from exllamav2.weight_quant import dequant_int8, dequant_q6, dequant_int4
-        ids = ids.to(self._head_q.device)
-        q, s = self._head_q[ids], self._head_s[ids]
+        dev_ids = ids.to(self._head_q.device)
+        q, s = self._head_q[dev_ids].cpu(), self._head_s[dev_ids].cpu()
         if self._head_mode == "int8":
             return dequant_int8(q, s, self._head_group)
         if self._head_mode == "q6":

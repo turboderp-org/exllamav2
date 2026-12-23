@@ -10,7 +10,7 @@
 // w4 packs two signed 4-bit weights per byte (low nibble = even k), so the
 // packed matrix is (N, K/2) uint8.
 //
-// EXL2_MTP_INT4_V2=1 (default OFF) selects the v2 kernel for m <= 4 when
+// EXL2_MTP_INT4_V2 (default ON; =0/false/off disables) selects the v2 kernel for m <= 4 when
 // K % 16 == 0 and group_size % 16 == 0 (16-weight uint64 stripes, dual FMA
 // accumulators); all other shapes keep the v1 kernel. Same accumulation
 // grouping per stripe, so results differ only by intra-stripe rounding.

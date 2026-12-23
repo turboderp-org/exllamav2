@@ -59,6 +59,24 @@ def resolve_sparse_weight_mode(fallback: str) -> str:
     return fallback
 
 
+def quantize_cpu_first(w: torch.Tensor, quant, group: int, device):
+    """Quantize on CPU/RAM, transfer ONLY the packed result to ``device``.
+
+    The quantize_* helpers allocate their fp32 block intermediates on
+    ``w.device``; calling them on a GPU-resident fp16 matrix therefore
+    materializes a full fp16 copy plus fp32 blocks on top of the serving
+    weights (the DFlash load peaked ~4 GB over the finished state on GPU0).
+    Quantizing the CPU copy instead keeps the GPU peak at the packed size:
+    the caller keeps the fp16 source in RAM, this function drops it as it
+    returns, and only ``q``/``s`` (already ~1/4 to ~1/2 the fp16 size)
+    cross to the device. ``quant`` is one of quantize_int4/int8/q6.
+    """
+    wc = w.detach().to(device="cpu").contiguous()
+    q, s = quant(wc, group)
+    del wc
+    return q.to(device), s.to(device)
+
+
 def int4_group_for(K: int) -> int:
     """Group size for a K-wide weight: 32 when it divides K, else per-row (K).
     Returns 0 when neither is kernel-legal (K % 8 != 0) -> caller stays fp16."""

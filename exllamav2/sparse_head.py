@@ -217,19 +217,24 @@ class SparseHead:
         self._ids_cpu = top
         self._observed_at_rebuild = self.observed
         with torch.inference_mode(False):
+            # Gather the fp16 source rows on CPU/RAM and quantize there:
+            # quantize_* allocates fp32 blocks on w.device, so gathering +
+            # quantizing on the compute device held a full fp16 subset plus
+            # quant blocks on GPU0 at every rebuild. self.subset stays a
+            # CPU tensor in quant modes (shape/compat only; logits() uses
+            # the packed device copy, dequant-chunked for m > 16). In fp16
+            # mode the subset IS the serving weight, so it goes to the
+            # device as before.
             if self.full is not None:
-                # full may be HOST-resident (EAGLE's CPU quant-load keeps the fp16
-                # head off GPU0): gather rows there, then move the small subset to
-                # the compute device BEFORE quantizing -- subset/subset8/subset_s
-                # must share the device of the activations the GEMV kernel gets.
-                self.subset = self.full[top.to(self.full.device)].to(self.device).contiguous()
+                self.subset = self.full[top.to(self.full.device)].cpu().contiguous()
             else:
-                self.subset = self.full_rows_fn(top).contiguous()
+                self.subset = self.full_rows_fn(top).cpu().contiguous()
             self.ids = top.to(self.device)
             # Any quant mode quantizes the subset; int8/int4/q6 select the scheme.
             # (The old gate was `if self.int8:` alone, so int4/q6-only flags silently
             # stayed fp16 unless the caller also set int8 as a master switch.)
             if self.int8 or self.int4 or self.q6:
+                from exllamav2.weight_quant import quantize_cpu_first
                 w = self.subset
                 N, K = w.shape
                 if self.q6:
@@ -239,9 +244,10 @@ class SparseHead:
                         print(f"[sparse-head] Q6 needs K % 4 == 0 (got {K}); "
                               f"subset stays fp16", flush = True)
                         self.subset8 = self.subset_s = None
+                        self.subset = self.subset.to(self.device)
                     else:
                         self._group = grp
-                        self.subset8, self.subset_s = quantize_q6(w, grp)
+                        self.subset8, self.subset_s = quantize_cpu_first(w, quantize_q6, grp, self.device)
                 elif self.int4:
                     # Per-group(32) symmetric INT4, packed two nibbles/byte. Finer
                     # groups than INT8's 128 (the 4-bit range is 16x coarser per
@@ -252,26 +258,22 @@ class SparseHead:
                         print(f"[sparse-head] INT4 needs K % 8 == 0 (got {K}); "
                               f"subset stays fp16", flush = True)
                         self.subset8 = self.subset_s = None
+                        self.subset = self.subset.to(self.device)
                     else:
                         self._group = grp
-                        self.subset8, self.subset_s = quantize_int4(w, grp)
+                        self.subset8, self.subset_s = quantize_cpu_first(w, quantize_int4, grp, self.device)
                 else:
                     # Per-group(128) symmetric INT8, NOT per-output-row: the head rows are
                     # outlier-dominated, so per-row scales collapse the subset logits to a
                     # constant common token once the sparse head activates (acc~0). Same
                     # defect/fix as the drafter weights + INT8 lm_head. Falls back to per-row
                     # if K isn't a multiple of 128.
+                    from exllamav2.weight_quant import quantize_int8
                     grp = 128 if K % 128 == 0 else K
                     self._group = grp
-                    ng = K // grp
-                    q = torch.empty((N, K), dtype=torch.int8, device=w.device)
-                    s = torch.empty((N, ng), dtype=torch.half, device=w.device)
-                    for i in range(0, N, 4096):
-                        blk = w[i:i + 4096].float().view(-1, ng, grp)
-                        sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
-                        q[i:i + blk.shape[0]] = torch.round(blk / sc).clamp_(-127, 127).to(torch.int8).view(-1, K)
-                        s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
-                    self.subset8, self.subset_s = q, s
+                    self.subset8, self.subset_s = quantize_cpu_first(w, quantize_int8, grp, self.device)
+            else:
+                self.subset = self.subset.to(self.device)
         self.probes = 0
         self.misses = 0
         self.argmax_misses = 0
@@ -288,7 +290,10 @@ class SparseHead:
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:
         shp = x.shape
-        if self.subset8 is not None and x.numel() // shp[-1] <= 8:
+        # GEMV kernels support m <= 16 (the _mm / _dtp_mm cap); use them for
+        # the whole draft block, not just m <= 8, so a q_len 9..16 block
+        # does not fall back to a dequant + fp16 matmul.
+        if self.subset8 is not None and x.numel() // shp[-1] <= 16:
             from exllamav2.ext import exllamav2_ext as ext_c
             if self.q6:
                 return ext_c.mtp_q6_gemm(
@@ -301,6 +306,21 @@ class SparseHead:
             return ext_c.mtp_int8_gemm(
                 x.reshape(-1, shp[-1]).contiguous(),
                 self.subset8, self.subset_s, self._group).view(*shp[:-1], self.subset.shape[0])
+        if self.subset8 is not None:
+            # m > 16: the GEMV kernels are capped at m <= 16, and a wider
+            # call must not fall back to the CPU fp16 subset (device
+            # mismatch, and it would re-materialize the fp16 copy on the
+            # device). Dequant the packed rows in blocks on the device
+            # instead -- same cold-path pattern as DFlash _mm.
+            from exllamav2.weight_quant import dequant_q6, dequant_int8, dequant_int4
+            deq = dequant_q6 if self.q6 else (dequant_int4 if self.int4 else dequant_int8)
+            xf = x.reshape(-1, shp[-1]).contiguous()
+            out = torch.empty((xf.shape[0], self.subset.shape[0]),
+                              dtype=torch.half, device=x.device)
+            for i in range(0, self.subset.shape[0], 2048):
+                j = min(i + 2048, self.subset.shape[0])
+                out[:, i:j] = xf @ deq(self.subset8[i:j], self.subset_s[i:j], self._group).t()
+            return out.view(*shp[:-1], self.subset.shape[0])
         return x @ self.subset.t()
 
     def map_ids(self, subset_ids: torch.Tensor) -> torch.Tensor:
