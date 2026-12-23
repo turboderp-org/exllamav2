@@ -2006,13 +2006,23 @@ def _dtp_grouped_convolve(st, x, base_k, dyn, block_size):
     basef = base_k.float().view(kernel, groups, cg)
     dynf = dyn.float().view(q_len, kernel, groups)
     out = torch.zeros_like(xf)
-    t_idx = torch.arange(q_len, device=x.device)
-    within = t_idx % block_size
     for offset in range(kernel):
         coef = basef[offset].unsqueeze(0) + dynf[:, offset, :].unsqueeze(-1)
         if offset == 0:
             shifted = xf
+        elif q_len <= block_size:
+            # Draft blocks always have q_len = window+1 <= block_size, so
+            # within == t and the mask is just t >= offset: one cat shift
+            # instead of a masked index-copy (same values, same order).
+            if offset < q_len:
+                shifted = torch.cat(
+                    [torch.zeros(offset, *xf.shape[1:], dtype = xf.dtype,
+                                  device = xf.device), xf[:-offset]], dim = 0)
+            else:
+                shifted = torch.zeros_like(xf)
         else:
+            t_idx = torch.arange(q_len, device = x.device)
+            within = t_idx % block_size
             shifted = torch.zeros_like(xf)
             valid = within >= offset
             shifted[valid] = xf[(t_idx - offset)[valid]]
