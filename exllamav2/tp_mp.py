@@ -665,7 +665,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # are copied (the rest of the row is unread until overwritten).
                 row, entry_id, p, wb, attach_snapshot = args
                 store, meta = ctx["cold_bundles"][entry_id]
-                _restore_row_offload(ctx["cache"], row, store, meta, p, wb)
+                _restore_row_offload(ctx["cache"], row, store, meta, p, wb,
+                                     entry_id=entry_id)
                 _requant_shadow_row(ctx["cache"], row, p)
                 if attach_snapshot:
                     _attach_ring_snapshot(ctx, row, entry_id)
@@ -1785,6 +1786,13 @@ def _pack_row_offload(ctx, row, pos, wb):
     # no compute kernel is left in flight to race the row reset / re-prefill that
     # follows this offload (mid-prefill cudaErrorLaunchFailure on the follow-up).
     torch.cuda.synchronize()
+    if getattr(cache, "paged", False):
+        # Unified paged pool: K/V lives in shared (npages, page_size, kvh, hd)
+        # arenas, NOT in per-row tensors -- key_states[l][row] would read
+        # physical page `row`, not the slot's logical KV. Gather through the
+        # slot's page tables instead (full: absolute [0, pos); SWA:
+        # ring-relative [0, pos - wb) capped at the ring depth).
+        return _pack_row_offload_paged(cache, row, pos, wb)
     ring = getattr(cache, "kv_state_size", 0)
     n = max(0, min(pos - wb, ring))
     blocks = []
@@ -1869,7 +1877,89 @@ def _pack_row_offload(ctx, row, pos, wb):
     return stag[:total], (pos, wb, blocks)
 
 
-def _restore_row_offload(cache, row, flat, meta, p, wb):
+def _pack_row_offload_paged(cache, row, pos, wb):
+    """Paged-pool variant of _pack_row_offload: gather ONE slot's logical K/V
+    through its page tables (full: absolute [0, pos); SWA: ring-relative
+    [0, min(pos - wb, ring))) into a flat host staging tensor. Every layer
+    reads kv_i8[l] (stripes + scales, or fp16 arenas for fp16 sides) in
+    kv_i8 order; meta blocks are 6-tuples (layer, count, 0, 0, "pg", is_swa)
+    so _restore_row_offload_paged can scatter the same tensors back."""
+    ring = getattr(cache, "kv_state_size", 0)
+    n_swa = max(0, min(pos - wb, ring))
+    blocks = []
+    total = 0
+    for l in range(cache.num_hidden_layers):
+        pair = cache.kv_i8.get(l)
+        if not pair:
+            continue
+        is_swa = bool(cache.is_swa_layer[l])
+        count = n_swa if is_swa else pos
+        if count <= 0:
+            continue
+        nb = 0
+        for t in pair:
+            if t is not None:
+                nb += count * math.prod(t.shape[2:]) * t.element_size()
+        if nb <= 0:
+            continue
+        blocks.append((l, count, 0, 0, "pg", is_swa))
+        total += nb
+    stag = torch.empty(max(total, 1), dtype=torch.uint8, pin_memory=False)
+    o = 0
+    for (l, count, _kh, _hd, _kind, is_swa) in blocks:
+        table = cache.pt_swa[row] if is_swa else cache.pt_full[row]
+        for t in cache.kv_i8[l]:
+            if t is None:
+                continue
+            g = torch.empty((1, count) + tuple(t.shape[2:]),
+                            dtype=t.dtype, device=t.device)
+            cache._gather_range(t, table, 0, count, g)
+            gu = g.contiguous().view(torch.uint8)
+            stag[o:o + gu.numel()].view(gu.shape).copy_(gu, non_blocking=True)
+            o += gu.numel()
+    torch.cuda.synchronize()
+    return stag[:total], (pos, wb, blocks)
+
+
+def _restore_row_offload_paged(cache, row, flat, meta, p, wb, entry_id=None):
+    """Paged-pool variant of _restore_row_offload: scatter a paged bundle's
+    prefixes back into ONE slot's pages. Binds/grows a lineage for the slot
+    (deterministic per rank: same inputs -> same free-list allocation, like
+    _pool_prepare) then scatters full layers at absolute [0, take) and SWA
+    layers at ring-relative [0, take) through the refreshed page tables."""
+    pc = getattr(cache, "_rc", cache)
+    if pc._slot_lineage[row] is None:
+        pc.bind_lineage(row, ("cold", entry_id) if entry_id else ("slot", row),
+                        pc._slot_ids[row] or [], 0,
+                        pc._slot_salt[row], pc._slot_lora[row], window_beg=wb)
+    pc.window_begs[row] = wb
+    pc.grow(row, p)
+    o = 0
+    with torch.inference_mode():
+        for (l, count, _kh, _hd, _kind, is_swa) in meta[2]:
+            take = min(p - wb, count) if is_swa else min(p, count)
+            take = max(0, take)
+            table = pc.pt_swa[row] if is_swa else pc.pt_full[row]
+            for t in pc.kv_i8[l]:
+                if t is None:
+                    continue
+                row_bytes = math.prod(t.shape[2:]) * t.element_size()
+                if take > 0:
+                    g = (flat[o:o + take * row_bytes].view(t.dtype)
+                         .view(1, take, *t.shape[2:]))
+                    pc._scatter_range(t, table, 0, take, g)
+                o += count * row_bytes
+        torch.cuda.synchronize()
+    pc.seq_lens[row] = p
+    pc.window_begs[row] = wb
+    if pc.batch_size == 1:
+        pc.current_seq_len = p
+        pc.window_beg = wb
+    if hasattr(pc, "invalidate_swa_staging"):
+        pc.invalidate_swa_staging()
+
+
+def _restore_row_offload(cache, row, flat, meta, p, wb, entry_id=None):
     """H2D an offloaded bundle's prefixes into one idle row at position p.
 
     Unpacks with the ORIGINAL packed shapes (meta), copies full layers [0, p)
@@ -1878,6 +1968,10 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
     (the verified single-sequence path reads those, not the row lists)."""
     pos0, wb0, blocks = meta
     assert wb <= p <= pos0, f"restore_row_offload: bad position {p} (wb {wb}, pos0 {pos0})"
+    if blocks and blocks[0][4] == "pg":
+        # Paged-pool bundle: scatter through the slot's page tables.
+        return _restore_row_offload_paged(cache, row, flat, meta, p, wb,
+                                          entry_id=entry_id)
     ring = getattr(cache, "kv_state_size", 0)
     _is_swa_r = getattr(cache, "is_swa_layer", None)
     o = 0
@@ -5251,7 +5345,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.send("restore-row", (row, eid, p, wb, attach_snapshot))
         _restore_row_offload(self.cache, row, bundle["master_flat"],
-                             bundle["master_meta"], p, wb)
+                             bundle["master_meta"], p, wb, entry_id=eid)
         # Cold-restore adopts the offloaded lineage's adapter identity (§13).
         self.set_row_lora(row, bundle.get("lora_id", 0))
         if attach_snapshot and bundle.get("local_snap") is not None:
