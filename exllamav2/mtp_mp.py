@@ -1567,8 +1567,8 @@ class MTPMPBatchDriver:
                     if _ax is None:
                         _ax = torch.zeros(W + 1, 1)
                     _auxs.append(_ax)
-                vlogits = torch.cat(_vls, dim=0)
-                vaux = torch.cat(_auxs, dim=0)
+                vlogits = torch.cat(_vls, dim=0)          # (B, W+1, V)
+                vaux = torch.stack(_auxs, dim=0)          # (B, W+1, feat)
             else:
                 vlogits, vaux = pg.forward_batch(vids, pos, rows, last_id_only=False,
                                                  graph_verify=True, return_row_aux=True)

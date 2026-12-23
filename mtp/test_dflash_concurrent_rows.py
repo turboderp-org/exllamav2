@@ -304,6 +304,19 @@ class StubPG:
     def mtp_set_seq_lens(self, lens):
         self.cache.seq_lens[:] = lens
 
+    def forward_state_row(self, r, input_ids, last_id_only=True, return_row_aux=False):
+        """Solo eager row verify (XCHECK / EAGER_MULTI oracle path): same tokens
+        and positions as the batch round, so the KV rewrite is idempotent. The
+        stub's point-mass target + aux tags make it a valid oracle for both."""
+        Wp1 = input_ids.shape[-1]
+        lg = torch.full((1, Wp1, V), -50.0)
+        lg[0, :, fp(r)] = 50.0
+        aux = torch.zeros(Wp1, FEAT)
+        aux[:, 0] = 1000 + r
+        aux[:, 1] = torch.arange(Wp1, dtype=torch.float32)
+        self.cache.seq_lens[r] += Wp1
+        return lg, torch.zeros(1, 1, 8), aux
+
     def forward_batch(self, vids, pos, rows, last_id_only=False, graph_verify=False,
                       return_row_aux=False):
         B, Wp1 = vids.shape
