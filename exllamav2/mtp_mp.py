@@ -1546,11 +1546,35 @@ class MTPMPBatchDriver:
             # graph captures aux for every row in a single replay. The verify window
             # runs decode_repl full-width, so aux (B, W+1, feat) is master-only.
             # vstates is a dummy the accept walk stores; the DFlash draft ignores it.
-            vlogits, vaux = pg.forward_batch(vids, pos, rows, last_id_only=False,
-                                             graph_verify=True, return_row_aux=True)
-            vlogits = vlogits.float().cpu()
-            if torch.is_tensor(vaux):
-                vaux = vaux.detach().cpu()                    # consume static buffer now
+            # EXL2_DFLASH_VERIFY_EAGER_MULTI=1 (OFF by default, diagnostic bypass):
+            # run a B>=2 round as per-row solo EAGER verifies through the proven B=1
+            # row path instead of the batched verify graph. The state_mode-3 B>=2
+            # graph is the one DFlash regime that never ran user-validated; the solo
+            # path is the exact single-user machinery (same tokens/positions, so the
+            # KV rewrite is idempotent). Each solo forward advances its row's
+            # seq_len -- rewind it afterwards; the driver owns the bookkeeping and
+            # applies the distributed post-accept rewind regardless. Costs ~B× the
+            # verify time (that is the point: correct-but-slow vs batched).
+            if len(rows) > 1 and os.environ.get(
+                    "EXL2_DFLASH_VERIFY_EAGER_MULTI", "0") == "1":
+                _vls, _auxs = [], []
+                for _bi, _r in enumerate(rows):
+                    _lg, _st, _ax = pg.forward_state_row(
+                        _r, vids[_bi:_bi + 1], last_id_only=False,
+                        return_row_aux=True)
+                    pg.mtp_set_seq_len_row(_r, pos[_bi])
+                    _vls.append(_lg.float().cpu())
+                    if _ax is None:
+                        _ax = torch.zeros(W + 1, 1)
+                    _auxs.append(_ax)
+                vlogits = torch.cat(_vls, dim=0)
+                vaux = torch.cat(_auxs, dim=0)
+            else:
+                vlogits, vaux = pg.forward_batch(vids, pos, rows, last_id_only=False,
+                                                 graph_verify=True, return_row_aux=True)
+                vlogits = vlogits.float().cpu()
+                if torch.is_tensor(vaux):
+                    vaux = vaux.detach().cpu()                # consume static buffer now
             vstates = torch.zeros(len(rows), W + 1, 1, dtype=torch.float32)
         else:
             vlogits, vstates = pg.forward_batch(
@@ -1569,8 +1593,44 @@ class MTPMPBatchDriver:
         # scalar==target!=batch -> batch draft compute wrong; all differ -> gather.
         _xc_on = (os.environ.get("EXL2_BATCH_DRAFT_XCHECK", "0") == "1"
                   and self.mtp_rounds % 25 == 0 and W > 0 and not _dflash)
+        # DFlash XCHECK (EXL2_DFLASH_XCHECK=1, OFF by default, multi-row only):
+        # re-run row 0's verify window through the proven B=1 EAGER row path (same
+        # tokens, same positions: the KV rewrite is idempotent; the row's position is
+        # rewound after) and diff the TARGET output (vlogits) and the DFlash aux taps
+        # against the batched verify graph's. solo==batch -> the B>=2 graph is clean
+        # (look at drafter/accept/streaming); a large logit diff -> the batched
+        # graphed verify corrupts this row's target output at B>=2; a large aux diff
+        # with clean logits -> the state_mode-3 aux tap capture is wrong (poisoned
+        # draft context). Small fp16 near-tie flips are expected (eager fp16-staging
+        # attention vs the int8 tensor-core kernel): the discriminator is magnitude.
+        _xcd_on = (os.environ.get("EXL2_DFLASH_XCHECK", "0") == "1"
+                   and _dflash and len(rows) > 1 and W > 0
+                   and self.mtp_rounds % 25 == 0)
         _i8p = bool((pg._mtp_kv or {}).get("i8p"))
         r0 = rows[0]
+        if _xcd_on:
+            _vl_solo, _st_solo, _aux_solo = pg.forward_state_row(
+                r0, vids[0:1], last_id_only=False, return_row_aux=True)
+            pg.mtp_set_seq_len_row(r0, pos[0])
+            _vl_solo = _vl_solo.float().cpu()[0]
+            _vb = vlogits[0]
+            _diff = (_vl_solo - _vb).abs().max().item()
+            _am = int((_vl_solo.argmax(dim=-1) == _vb.argmax(dim=-1)).sum())
+            _vsz = tokenizer.get_vocab_size()
+            _rv = ((_vl_solo[:, :_vsz] - _vb[:, :_vsz]).abs().max().item()
+                   if _vsz < _vb.shape[-1] else _diff)
+            _t5 = (_vl_solo.topk(5, dim=-1).values
+                   - _vb.topk(5, dim=-1).values).abs().max().item()
+            _aux_d = 0.0
+            if _aux_solo is not None and vaux is not None and _aux_solo.dim() == 2:
+                _as_, _ab = _aux_solo.float(), vaux[0].float()
+                _n = min(_as_.shape[0], _ab.shape[0])
+                _aux_d = (_as_[:_n] - _ab[:_n]).abs().max().item()
+            print(f"[xcheck-dflash] round {self.mtp_rounds} row {r0} B={len(rows)} "
+                  f"solo-vs-batch verify argmax {_am}/{W + 1} maxlogitdiff={_diff:.4f} "
+                  f"realvocab={_rv:.4f} top5={_t5:.4f} auxmaxdiff={_aux_d:.6f} "
+                  f"pos={pos[0]} solo={_vl_solo.argmax(dim=-1).tolist()} "
+                  f"batch={_vb.argmax(dim=-1).tolist()}", flush=True)
         # Scalar draft comparison needs the full-depth fp16 shadow (skip under INT8).
         if _xc_on and not _i8p:
             d_ = self.drafter
