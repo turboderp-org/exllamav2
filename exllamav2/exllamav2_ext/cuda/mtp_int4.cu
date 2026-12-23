@@ -1,4 +1,6 @@
 #include "mtp_int4.cuh"
+#include <cstdlib>
+#include <cstring>
 
 // Weight-only INT4 GEMV: out(m, N) = x(m, K) fp16 @ w4(N, K)^T * scale(N, K/gs).
 // w4 packs two signed 4-bit weights per byte (low nibble = even k): (N, K/2)
@@ -86,6 +88,126 @@ mtp_int4_gemm_kernel
     }
 }
 
+// v2 (EXL2_MTP_INT4_V2=1, default OFF): 16-weight (uint64) stripes with two
+// independent FMA accumulators per row. The v1 kernel keeps a single `acc`
+// chain per row, so at the draft's m=3 the FMA latency (~4 cycles) -- not
+// weight bandwidth -- gates issue; halving the stripe count also halves the
+// per-stripe scale loads. Accumulation stays per-stripe: even/odd FMA chains
+// are summed, then scaled by gs exactly as v1, so the only rounding change
+// is intra-stripe order. A 16-wide stripe never crosses a group boundary
+// (group % 16 == 0, k 16-aligned), and the single possible 8-wide tail
+// (K % 16 == 8) is handled by one v1-style stripe. Restricted to m <= 4,
+// where the unpack cost is amortised over the fewest rows and the FMA-chain
+// bottleneck bites hardest; m > 4 keeps v1 byte-for-byte. Dispatch guards
+// (K % 16, group % 16, m) fall back to v1 when any is unmet.
+template <int M, typename OUT>
+__global__ void __launch_bounds__(256)
+mtp_int4_gemm_kernel_v2
+(
+    const half* __restrict__ x,
+    const uint8_t* __restrict__ w4,
+    const half* __restrict__ scale,
+    OUT* __restrict__ out,
+    int N,
+    int K,
+    int group_size
+)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+    const uint8_t* wrow = w4 + (long)n * (K >> 1);
+    const int ng = K / group_size;
+    float total[M];
+    #pragma unroll
+    for (int m = 0; m < M; m++) total[m] = 0.0f;
+
+    int k;
+    for (k = lane * 16; k + 16 <= K; k += 512)
+    {
+        const uint64_t wv = *(const uint64_t*)(wrow + (k >> 1));
+        const float gs = __half2float(scale[(long)n * ng + (k / group_size)]);
+        float w[16];
+        #pragma unroll
+        for (int b = 0; b < 8; b++)
+        {
+            const uint32_t byte = (uint32_t)((wv >> (8 * b)) & 0xffu);
+            const int lo = (int)(byte & 0xfu);
+            const int hi = (int)(byte >> 4);
+            w[2 * b]     = (float)((lo << 28) >> 28);
+            w[2 * b + 1] = (float)((hi << 28) >> 28);
+        }
+        #pragma unroll
+        for (int m = 0; m < M; m++)
+        {
+            const half2* xh = (const half2*)(x + (long)m * K + k);
+            float a0 = 0.0f, a1 = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++)
+            {
+                const float2 xf = __half22float2(xh[j]);
+                a0 = fmaf(xf.x, w[2 * j], a0);
+                a1 = fmaf(xf.y, w[2 * j + 1], a1);
+            }
+            total[m] += (a0 + a1) * gs;
+        }
+    }
+    if (k < K)
+    {
+        // K % 16 == 8: exactly one 8-weight tail stripe for this lane.
+        const uint32_t wv = *(const uint32_t*)(wrow + (k >> 1));
+        const float gs = __half2float(scale[(long)n * ng + (k / group_size)]);
+        float w[8];
+        #pragma unroll
+        for (int b = 0; b < 4; b++)
+        {
+            const uint32_t byte = (wv >> (8 * b)) & 0xffu;
+            const int lo = (int)(byte & 0xfu);
+            const int hi = (int)(byte >> 4);
+            w[2 * b]     = (float)((lo << 28) >> 28);
+            w[2 * b + 1] = (float)((hi << 28) >> 28);
+        }
+        #pragma unroll
+        for (int m = 0; m < M; m++)
+        {
+            const half2* xh = (const half2*)(x + (long)m * K + k);
+            float a0 = 0.0f, a1 = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+            {
+                const float2 xf = __half22float2(xh[j]);
+                a0 = fmaf(xf.x, w[2 * j], a0);
+                a1 = fmaf(xf.y, w[2 * j + 1], a1);
+            }
+            total[m] += (a0 + a1) * gs;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M; m++)
+    {
+        float s = total[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0)
+        {
+            if constexpr (sizeof(OUT) == 4) out[(long)m * N + n] = s;
+            else out[(long)m * N + n] = __float2half(s);
+        }
+    }
+}
+
+static bool mtp_int4_v2_enabled()
+{
+    static const bool on = []() {
+        const char* v = std::getenv("EXL2_MTP_INT4_V2");
+        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0);
+    }();
+    return on;
+}
+
 template <typename OUT>
 void mtp_int4_gemm_cuda_t
 (
@@ -101,6 +223,17 @@ void mtp_int4_gemm_cuda_t
 )
 {
     dim3 grid((N + 7) / 8);
+    if (mtp_int4_v2_enabled() && m >= 1 && m <= 4 && K % 16 == 0 && group_size % 16 == 0)
+    {
+        switch (m)
+        {
+            case 1: mtp_int4_gemm_kernel_v2<1, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 2: mtp_int4_gemm_kernel_v2<2, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 3: mtp_int4_gemm_kernel_v2<3, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 4: mtp_int4_gemm_kernel_v2<4, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        }
+        return;
+    }
     switch (m)
     {
         case 1: mtp_int4_gemm_kernel<1, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;

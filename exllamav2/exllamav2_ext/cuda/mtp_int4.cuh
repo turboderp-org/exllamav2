@@ -9,6 +9,11 @@
 // out(m, N) = x(m, K) fp16 @ w4(N, K)^T * scale(N, K/group_size) fp16, m <= 16.
 // w4 packs two signed 4-bit weights per byte (low nibble = even k), so the
 // packed matrix is (N, K/2) uint8.
+//
+// EXL2_MTP_INT4_V2=1 (default OFF) selects the v2 kernel for m <= 4 when
+// K % 16 == 0 and group_size % 16 == 0 (16-weight uint64 stripes, dual FMA
+// accumulators); all other shapes keep the v1 kernel. Same accumulation
+// grouping per stripe, so results differ only by intra-stripe rounding.
 void mtp_int4_gemm_cuda
 (
     const half* x,
