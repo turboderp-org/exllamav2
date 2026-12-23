@@ -156,21 +156,19 @@ def _adaptive_window(W_base, cur_W, acc_ema, draft_step, nondraft):
     return best_W if best_tp > tp(cur_W) * 1.03 else cur_W
 
 
-def _adaptive_window_dflash(W_base, cur_W, acc_ema, draft_dt, base_cost, verify_dt):
-    """Block-drafter (DFlash) variant of _adaptive_window.
-
-    DFlash drafts in ONE parallel block pass: draft cost is ~flat in W
-    (measured 12.7 ms at W=2, flat in W), only the verify forward grows
-    with q_len = W+1 rows. The sequential model prices draft as
-    W * draft_step and therefore systematically undervalues larger W.
-    Here cost(W) = base_cost + draft_dt + marginal * (W - cur_W), where
-    base_cost is the non-draft, non-verify round cost (accept/pre/rewind)
-    and marginal is the per-extra-verify-row cost (verify reads the
-    weights once, so the marginal row is ~8% of the whole verify --
-    measured 23 ms plain (1 row) -> 26.2 ms at q_len=3). Hysteresis:
-    switch only on a >3% modeled gain over the current W.
-    """
-    if W_base <= 1 or cur_W < 1 or draft_dt <= 0 or base_cost <= 0:
+def _adaptive_window_dflash(W_base, cur_W, acc_ema, draft_const, nondraft,
+                            marginal_frac = 0.08):
+    """DFlash variant of _adaptive_window. DFlash drafts a whole block in ONE
+    parallel pass, so draft cost is ~flat in W (q_len = W+1 only), unlike the
+    sequential drafters _adaptive_window models. Pricing draft as
+    W*draft_step (the old caller passed _draft_dt / W) systematically
+    over-penalized larger W and shrank W 3 -> 2 on every eval in the field.
+    Here cost(W) = draft_const + nondraft + marginal * (W - cur_W), where
+    marginal is the verify/accept cost of one extra verify row: verify is
+    weight-read dominated, so an extra row reuses the weight pass (measured
+    ~3 ms/row against ~38 ms nondraft at W=3 on the 30B / 4x3090 rig, i.e.
+    ~8% of nondraft). Same p-fit and 3% hysteresis as _adaptive_window."""
+    if W_base <= 1 or cur_W < 1 or draft_const <= 0 or nondraft <= 0:
         return cur_W
     lo, hi = 0.01, 0.99
     for _ in range(14):
@@ -185,7 +183,7 @@ def _adaptive_window_dflash(W_base, cur_W, acc_ema, draft_dt, base_cost, verify_
         else:
             hi = mid
     p = (lo + hi) * 0.5
-    marginal = max(0.0, 0.08 * verify_dt)
+    marginal = max(0.5, marginal_frac * nondraft)
 
     def tp(W):
         emit = 1.0
@@ -193,7 +191,7 @@ def _adaptive_window_dflash(W_base, cur_W, acc_ema, draft_dt, base_cost, verify_
         for _i in range(W):
             pw *= p
             emit += pw
-        return emit / (base_cost + draft_dt + marginal * (W - cur_W))
+        return emit / (draft_const + nondraft + marginal * (W - cur_W))
 
     best_W, best_tp = cur_W, tp(cur_W)
     for W in range(1, W_base + 1):
@@ -201,6 +199,21 @@ def _adaptive_window_dflash(W_base, cur_W, acc_ema, draft_dt, base_cost, verify_
         if t > best_tp:
             best_W, best_tp = W, t
     return best_W if best_tp > tp(cur_W) * 1.03 else cur_W
+
+
+def _dflash_w_cap(W_base, ctx_len):
+    """Context cap for DFlash draft window (measured 2026-12-22, 22,259-token
+    prompt, B=1): verify cost grows ~10 ms per extra verify row at long
+    context (attention over the full KV), so W=2 (43.6 ms/round, 41.5 T/s)
+    beats W=3 (57.4 ms, 34.3 T/s) and W=4 (68.5 ms, 29.6 T/s). At ~9k tokens
+    W=3 was fine (41 T/s). The marginal-cost model in
+    _adaptive_window_dflash underestimates the long-context verify marginal,
+    so cap the window by context instead of trusting the model there."""
+    if ctx_len >= 16384:
+        return min(W_base, 2)
+    if ctx_len >= 8192:
+        return min(W_base, 3)
+    return W_base
 
 
 class MTPMPDriver:
@@ -1037,6 +1050,7 @@ class MTPMPBatchDriver:
         # high. Uses the same acc EMA as the bypass plus per-round cost EMAs.
         self._adaptive_enabled = os.environ.get("EXL2_MTP_ADAPTIVE_W", "1") != "0"
         self._ad_draft_step = 0.0
+        self._ad_draft_const = 0.0
         self._ad_nondraft = 0.0
         self._ad_W = int(window)
         self._ad_next_eval = 32
@@ -1060,6 +1074,7 @@ class MTPMPBatchDriver:
             self._bypass = False
             self._full_rounds = 0
             self._acc_ema = 0.0
+            self._ad_W = int(self.W)
             self._probe_left = 0
         if full_states is not None and hasattr(self.drafter, "prefill_target_row"):
             self.drafter.prefill_target_row(r, prompt_ids[:, prefill_start:],
@@ -1462,7 +1477,10 @@ class MTPMPBatchDriver:
                filter_map=None, top_k_map=None):
         pg = self.pg
         cache = pg.cache
-        W = self.W
+        # Sticky adaptive W: persist the last evaluated window across rounds
+        # (was reset to self.W every round, so an evaluation only ever applied
+        # to a single round before being discarded).
+        W = self._ad_W
         _t0 = self._time.perf_counter()
         _acc_before = self.mtp_acc
         # Bypass mode: near-zero acceptance -> 1-row decode rounds (no draft window).
@@ -1486,26 +1504,36 @@ class MTPMPBatchDriver:
         if self._adaptive_enabled and not self._bypass and W > 0 and not _probing \
                 and self._full_rounds >= 32 and self.mtp_rounds >= self._ad_next_eval:
             self._ad_next_eval = self.mtp_rounds + 16
-            if self._dflash and os.environ.get("EXL2_MTP_ADAPTIVE_W_DFLASH", "0") != "0":
-                # DFlash drafts in one block pass: price draft as a constant
-                # plus a marginal verify row, not W * draft_step. Cumulative
-                # per-round means from the phase timers (bench run
-                # 20261223_012220: draft 12.7, verify 26.2, ms/round 44.1).
-                _r = max(1, self.mtp_rounds)
-                _nw = _adaptive_window_dflash(
-                    self.W, W, self._acc_ema,
-                    self.t_draft / _r,
-                    max(1e-6, (self.t_round - self.t_draft - self.t_verify) / _r),
-                    self.t_verify / _r)
+            if getattr(self.drafter, "is_dflash", False):
+                _ctx = max((cache.seq_lens[r] for r in rows), default=0)
+                _w_cap = _dflash_w_cap(self.W, _ctx)
+                if _w_cap < W:
+                    # Above the context cap: force down immediately (the
+                    # marginal-cost model would keep W on hysteresis).
+                    if _batch_log_on():
+                        print(f"[mtp-mp-batch] adaptive W: {W} -> {_w_cap} "
+                              f"(ctx cap, seq {_ctx})", flush=True)
+                    W = _w_cap
+                    self._ad_W = W
+                else:
+                    _nw = _adaptive_window_dflash(_w_cap, W, self._acc_ema,
+                                                  self._ad_draft_const,
+                                                  self._ad_nondraft)
+                    if _nw != W:
+                        if _batch_log_on():
+                            print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
+                                  f"(acc EMA {self._acc_ema:.3f})", flush=True)
+                        W = _nw
+                    self._ad_W = W
             else:
                 _nw = _adaptive_window(self.W, W, self._acc_ema,
                                        self._ad_draft_step, self._ad_nondraft)
-            if _nw != W:
-                if _batch_log_on():
-                    print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
-                          f"(acc EMA {self._acc_ema:.3f})", flush=True)
-                W = _nw
-            self._ad_W = W
+                if _nw != W:
+                    if _batch_log_on():
+                        print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
+                              f"(acc EMA {self._acc_ema:.3f})", flush=True)
+                    W = _nw
+                self._ad_W = W
 
         for r in rows:
             row = self.rows[r]
@@ -2108,9 +2136,11 @@ class MTPMPBatchDriver:
                     _nd = _round_wall - _draft_dt
                     if self._full_rounds == 1:
                         self._ad_draft_step, self._ad_nondraft = _ds, _nd
+                        self._ad_draft_const = _draft_dt
                     else:
                         self._ad_draft_step += (_ds - self._ad_draft_step) / 16.0
                         self._ad_nondraft += (_nd - self._ad_nondraft) / 16.0
+                        self._ad_draft_const += (_draft_dt - self._ad_draft_const) / 16.0
                 if _probing:
                     self._probe_acc += _a
                     self._probe_rounds += 1
@@ -2120,6 +2150,7 @@ class MTPMPBatchDriver:
                             self._bypass = False
                             self._full_rounds = 0
                             self._acc_ema = 0.0
+                            self._ad_W = int(self.W)
                             if _batch_log_on():
                                 print(f"[mtp-mp-batch] acc-bypass DISENGAGED: probe "
                                       f"acc/round {_pavg:.3f} -- drafting restored", flush=True)
