@@ -201,6 +201,21 @@ def _adaptive_window_dflash(W_base, cur_W, acc_ema, draft_const, nondraft,
     return best_W if best_tp > tp(cur_W) * 1.03 else cur_W
 
 
+def _dflash_w_cap(W_base, ctx_len):
+    """Context cap for DFlash draft window (measured 2026-12-22, 22,259-token
+    prompt, B=1): verify cost grows ~10 ms per extra verify row at long
+    context (attention over the full KV), so W=2 (43.6 ms/round, 41.5 T/s)
+    beats W=3 (57.4 ms, 34.3 T/s) and W=4 (68.5 ms, 29.6 T/s). At ~9k tokens
+    W=3 was fine (41 T/s). The marginal-cost model in
+    _adaptive_window_dflash underestimates the long-context verify marginal,
+    so cap the window by context instead of trusting the model there."""
+    if ctx_len >= 16384:
+        return min(W_base, 2)
+    if ctx_len >= 8192:
+        return min(W_base, 3)
+    return W_base
+
+
 class MTPMPDriver:
     """One-token-at-a-time MTP speculation over a ``TPProcessGroup`` target."""
 
@@ -1490,18 +1505,35 @@ class MTPMPBatchDriver:
                 and self._full_rounds >= 32 and self.mtp_rounds >= self._ad_next_eval:
             self._ad_next_eval = self.mtp_rounds + 16
             if getattr(self.drafter, "is_dflash", False):
-                _nw = _adaptive_window_dflash(self.W, W, self._acc_ema,
-                                              self._ad_draft_const,
-                                              self._ad_nondraft)
+                _ctx = max((cache.seq_lens[r] for r in rows), default=0)
+                _w_cap = _dflash_w_cap(self.W, _ctx)
+                if _w_cap < W:
+                    # Above the context cap: force down immediately (the
+                    # marginal-cost model would keep W on hysteresis).
+                    if _batch_log_on():
+                        print(f"[mtp-mp-batch] adaptive W: {W} -> {_w_cap} "
+                              f"(ctx cap, seq {_ctx})", flush=True)
+                    W = _w_cap
+                    self._ad_W = W
+                else:
+                    _nw = _adaptive_window_dflash(_w_cap, W, self._acc_ema,
+                                                  self._ad_draft_const,
+                                                  self._ad_nondraft)
+                    if _nw != W:
+                        if _batch_log_on():
+                            print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
+                                  f"(acc EMA {self._acc_ema:.3f})", flush=True)
+                        W = _nw
+                    self._ad_W = W
             else:
                 _nw = _adaptive_window(self.W, W, self._acc_ema,
                                        self._ad_draft_step, self._ad_nondraft)
-            if _nw != W:
-                if _batch_log_on():
-                    print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
-                          f"(acc EMA {self._acc_ema:.3f})", flush=True)
-                W = _nw
-            self._ad_W = W
+                if _nw != W:
+                    if _batch_log_on():
+                        print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
+                              f"(acc EMA {self._acc_ema:.3f})", flush=True)
+                    W = _nw
+                self._ad_W = W
 
         for r in rows:
             row = self.rows[r]
