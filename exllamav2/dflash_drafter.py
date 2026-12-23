@@ -1555,6 +1555,15 @@ class DFlashDrafter:
     # ---- TP draft ----
     def draft_window_tp(self, last_token, pos, window,
                         draft_temp: float = 0.0, rng=None, return_qinfo: bool = False):
+        # Env-gated draft timing (EXL2_DFLASH_DRAFT_TIMING=1, default OFF):
+        # splits draft wall time into host plan / GPU layers / GPU head /
+        # selector, so a CUDA-graph capture decision is based on measured
+        # kernel-vs-gap, not guesswork. Event pairs are stored and only
+        # synchronised once per 50 drafts (summary print), so the per-draft
+        # overhead is two event records per phase.
+        _timing = os.environ.get("EXL2_DFLASH_DRAFT_TIMING", "0") == "1"
+        import time as _time
+        _t_wall0 = _time.perf_counter() if _timing else 0.0
         import torch.distributed as dist
         st = self._tp_st
         st["cur_row"] = self._cur_row
@@ -1574,24 +1583,64 @@ class DFlashDrafter:
         # Trigger the workers to enter the lockstep draft (plan + broadcast recv +
         # layers + head AG), then run the master's share in the same collective order.
         self._tp_pg.fanout_dflash_tp_draft(self._cur_row, anchor, pos, window)
+        _t_plan = _time.perf_counter() if _timing else 0.0
+        _ev_layers = _ev_head = None
+        if _timing:
+            _ev_layers = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            _ev_head = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            _ev_layers[0].record()
         with torch.inference_mode(False):
             _dtp_plan_ring(st, pos, q_len)
+            if _timing:
+                _plan_dt = _time.perf_counter() - _t_plan
             ids = torch.full((1, q_len), self.mask_token_id, dtype=torch.long)
             ids[0, 0] = anchor
             x = self._embed(ids).view(1, q_len, self.hidden_size).contiguous()
             dist.broadcast(x, src=0, group=group)
             x = _dtp_layers(st, x, pos, q_len)
+            if _timing:
+                _ev_layers[1].record()
+                _ev_head[0].record()
             x = _rmsnorm(x, st["final_norm"], self.rms_norm_eps)
             logits = _dtp_head(st, x)
+            if _timing:
+                _ev_head[1].record()
             if self.output_multiplier != 1.0:
                 logits = logits * self.output_multiplier
             if self.softcap:
                 ext_c.softcap_(logits, float(self.softcap))
+            _t_sel = _time.perf_counter() if _timing else 0.0
             draft, qinfo = self._selector_walk(x, logits, anchor, window,
                                                draft_temp=draft_temp, rng=rng)
+            if _timing:
+                _sel_dt = _time.perf_counter() - _t_sel
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
-        return (draft.cpu(), qinfo) if return_qinfo else (draft.cpu(), None)
+        _out = (draft.cpu(), qinfo) if return_qinfo else (draft.cpu(), None)
+        if _timing:
+            _tm = st.setdefault("timing", {"n": 0, "wall": [], "plan": [],
+                                           "layers": [], "head": [], "selector": []})
+            _tm["wall"].append(_time.perf_counter() - _t_wall0)
+            _tm["plan"].append(_plan_dt)
+            _tm["selector"].append(_sel_dt)
+            _tm["layers"].append(_ev_layers)
+            _tm["head"].append(_ev_head)
+            _tm["n"] += 1
+            if _tm["n"] % 50 == 0:
+                _ev_layers[-1][1].synchronize()
+                _ev_head[-1][1].synchronize()
+                _mean_s = lambda xs: sum(xs) / len(xs) * 1000.0  # seconds -> ms
+                _mean_ms = lambda xs: sum(xs) / len(xs)         # already ms
+                _lg = _mean_ms([a.elapsed_time(b) for a, b in _tm["layers"]])
+                _hg = _mean_ms([a.elapsed_time(b) for a, b in _tm["head"]])
+                print(f"[dflash-timing] n={_tm['n']} wall={_mean_s(_tm['wall']):.2f}ms "
+                      f"plan={_mean_s(_tm['plan']):.2f}ms layers_gpu={_lg:.2f}ms "
+                      f"head_gpu={_hg:.2f}ms selector={_mean_s(_tm['selector']):.2f}ms "
+                      f"gpu_busy={( _lg + _hg) / _mean_s(_tm['wall']) * 100:.0f}% "
+                      f"(gpu_busy<60% = launch/pipe-bound, graph will help; "
+                      f">85% = kernel-bound)", flush=True)
+                _tm.update({"wall": [], "plan": [], "layers": [], "head": [], "selector": []})
+        return _out
 
     def draft_window_batch_tp(self, base_tok, base_state, pos, window=None,
                               temps=None, rngs=None, return_qinfo=False):
