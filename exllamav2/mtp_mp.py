@@ -459,6 +459,12 @@ class MTPMPDriver:
             )
             p = torch.zeros(vocab, dtype=torch.float32)
             p.scatter_(0, kt[0, 0].long(), kp[0, 0].float())
+            # Defensive: the sample_basic top-k extraction can drop mass if a
+            # fake (prob-0) entry duplicates a real token id. Renormalize so
+            # acceptance / _sample_from always see a proper distribution.
+            total = float(p.sum())
+            if total > 0.0 and abs(total - 1.0) > 1e-6:
+                p = p / total
             return p
 
         lg = logits_row.clone().float()
@@ -491,8 +497,13 @@ class MTPMPDriver:
     @staticmethod
     def _sample_from(p, rv):
         """Sample a token id from a dense probability vector with uniform rv in [0,1)."""
-        cdf = torch.cumsum(p, dim=0)
-        return int(torch.searchsorted(cdf, torch.tensor(rv, dtype=torch.float32)).item())
+        total = float(p.sum())
+        if total > 0.0:
+            cdf = torch.cumsum(p / total, dim=0)
+        else:
+            return 0
+        idx = int(torch.searchsorted(cdf, torch.tensor(rv, dtype=torch.float32)).item())
+        return min(max(idx, 0), len(p) - 1)
 
     def _round(self, settings=None, tokenizer=None, sequence_ids=None, ban_tokens=None,
                filters=None):

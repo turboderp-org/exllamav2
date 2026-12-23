@@ -24,6 +24,8 @@
     #define _mm_free(a) free(a)
 #endif
 
+#include <vector>
+
 #include "ext_sampling.h"
 
 #include "cpp/generator.h"
@@ -253,14 +255,23 @@ std::vector<float> sample_basic
                 output_kprobs[i][0][j] = tp;
             }
 
-            // Candidate tokens are only valid up to num_candidates, so fake the ones with prob == 0
-
+            // Candidate tokens are only valid up to num_candidates, so fake the ones with prob == 0.
+            // Build a used-mask over the kept candidates once, then walk fake_idx
+            // upward skipping used ids. The previous scan-and-restart loop set
+            // k = 0 and then ++k skipped index 0 on the rescan, so a used id at
+            // position 0 (the top token) was missed whenever fake_idx incremented
+            // past a used id at a later position -- emitting a duplicate fake
+            // entry that overwrote the top token's prob with 0.0 in Python's
+            // scatter_ (mass loss, wrong argmax, unnormalized _dense_probs).
+            std::vector<char> used(vocab_size, 0);
+            for (int k = 0; k < num_candidates; ++k)
+                if (temp_indices[k] >= 0 && temp_indices[k] < vocab_size)
+                    used[temp_indices[k]] = 1;
             int fake_idx = 0;
             for (; j < num_probs; ++j)
             {
-                for (int k = 0; k < num_candidates; ++k)
-                    if (temp_indices[k] == fake_idx) { fake_idx++; k = 0; }
-
+                while (fake_idx < vocab_size && used[fake_idx]) fake_idx++;
+                if (fake_idx >= vocab_size) break;
                 output_ktokens[i][0][j] = fake_idx;
                 output_kprobs[i][0][j] = 0.0f;
                 fake_idx++;
