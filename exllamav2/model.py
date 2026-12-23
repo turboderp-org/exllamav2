@@ -2594,7 +2594,14 @@ class ExLlamaV2:
                 use_graphs = False,
             )
             if return_row_aux:
-                lg, ax = r
+                # forward() returns (logits, last_state, row_aux) when
+                # return_row_aux (both return sites, model.py:1379/:1706),
+                # unlike the graph path above which returns (logits,
+                # aux_buf). Discard the intermediate state, matching the
+                # graph path; unpacking as a 2-tuple crashed every eager
+                # fallback (e.g. verify-graph capture OOM) with
+                # "too many values to unpack (expected 2)".
+                lg, _st, ax = r
                 aux_rows.append(ax)
             elif return_row_states or return_last_state:
                 lg, st = r
