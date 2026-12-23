@@ -1627,8 +1627,10 @@ class DFlashDrafter:
             _tm["head"].append(_ev_head)
             _tm["n"] += 1
             if _tm["n"] % 50 == 0:
-                _ev_layers[-1][1].synchronize()
-                _ev_head[-1][1].synchronize()
+                # _ev_layers/_ev_head are (start, end) Event tuples, not
+                # lists of tuples: [-1][1] indexed the Event itself.
+                _ev_layers[1].synchronize()
+                _ev_head[1].synchronize()
                 _mean_s = lambda xs: sum(xs) / len(xs) * 1000.0  # seconds -> ms
                 _mean_ms = lambda xs: sum(xs) / len(xs)         # already ms
                 _lg = _mean_ms([a.elapsed_time(b) for a, b in _tm["layers"]])
