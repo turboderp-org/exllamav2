@@ -1546,20 +1546,21 @@ class MTPMPBatchDriver:
             # graph captures aux for every row in a single replay. The verify window
             # runs decode_repl full-width, so aux (B, W+1, feat) is master-only.
             # vstates is a dummy the accept walk stores; the DFlash draft ignores it.
-            # EXL2_DFLASH_VERIFY_EAGER_MULTI (DEFAULT ON since 2026-12-23): run a
-            # B>=2 round as per-row solo EAGER verifies through the proven B=1 row
-            # path instead of the batched verify graph. The state_mode-3 B>=2 graph
-            # is the one DFlash regime that never ran user-validated, and it was
-            # the prime suspect for multi-user turns ending early (single-user B=1
-            # was clean); the solo path is the exact single-user machinery (same
+            # EXL2_DFLASH_VERIFY_EAGER_MULTI=1 (OFF by default, diagnostic bypass):
+            # run a B>=2 round as per-row solo EAGER verifies through the proven B=1
+            # row path instead of the batched verify graph. The state_mode-3 B>=2
+            # graph is the one DFlash regime that never ran user-validated, and it
+            # was the prime suspect for multi-user turns ending early (single-user
+            # B=1 was clean); the solo path is the exact single-user machinery (same
             # tokens/positions, so the KV rewrite is idempotent). Each solo forward
             # advances its row's seq_len -- rewind it afterwards; the driver owns
             # the bookkeeping and applies the distributed post-accept rewind
-            # regardless. Costs ~B× the verify time (that is the price for the
-            # verified path). Set EXL2_DFLASH_VERIFY_EAGER_MULTI=0 to restore the
-            # batched graph.
+            # regardless. Costs ~B× the verify time (the old per-row scalar loop
+            # collapsed concurrent-request t/s, solo 41 -> ~6.8 at B=2), so it stays
+            # a diagnostic only -- use EXL2_DFLASH_XCHECK to confirm whether the
+            # batched graph is actually at fault before paying that cost.
             if len(rows) > 1 and os.environ.get(
-                    "EXL2_DFLASH_VERIFY_EAGER_MULTI", "1") != "0":
+                    "EXL2_DFLASH_VERIFY_EAGER_MULTI", "0") == "1":
                 _vls, _auxs = [], []
                 for _bi, _r in enumerate(rows):
                     _lg, _st, _ax = pg.forward_state_row(
